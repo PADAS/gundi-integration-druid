@@ -610,6 +610,7 @@ class _ObservationsPuller:
         if not state.get("cursor"):
             fixes = await self.session.call(client.get_latest_fixes, kind, device.id,
                                             limit=self.config.latest_fixes_for_new_devices)
+            await self._save_window_start(device, kind, fixes, cursors)
             _, outcome = await self._send_fixes(device, kind, fixes, status, {}, cursors)
             if outcome == OUT_OF_TIME:
                 self._cut_for_time(device)
@@ -647,6 +648,23 @@ class _ObservationsPuller:
                     return
                 state = cursors[kind.name]
         self.cut_short.add(device.id)  # MAX_FIX_PAGES read and still a full page: more next run
+
+    async def _save_window_start(self, device: Device, kind: FixKind, fixes: List[dict], cursors: dict):
+        """Save a cursor just before a new device's first window of fixes, before any of it is sent.
+
+        Until a batch is accepted the window's own cursor isn't saved, so without this a run that is held
+        by Gundi, runs out of time or fails would take a fresh latest window next run: fixes that arrived
+        meanwhile push the oldest out of it, and those would never be sent. From this cursor the next run
+        reads on from the window's oldest fix instead. Replaced as soon as a batch is accepted.
+        """
+        stamps = [(parsed, fix["timestamp"]) for fix in fixes
+                  if (parsed := client.parse_timestamp(fix.get("timestamp"))) is not None]
+        start = _just_before(min(stamps)[1]) if stamps else None
+        if start is None:
+            return  # nothing to send, or a timestamp this can't step back from: as before, a fresh window
+        cursors[kind.name] = {**(cursors.get(kind.name) or {}), "cursor": start, "at_cursor": []}
+        await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors,
+                                      source_id=_device_state_id(device))
 
     async def _stuck(self, device: Device, kind: FixKind, cursor: str, why: str):
         self.cut_short.add(device.id)

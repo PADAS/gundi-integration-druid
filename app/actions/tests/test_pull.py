@@ -564,7 +564,13 @@ async def test_gundi_rejecting_a_batch_leaves_the_cursor_and_fails_the_run(druid
     with pytest.raises(httpx.HTTPStatusError):
         await pull(integration)
 
-    assert state.cursors(integration, "a1") == {}
+    # Only the start of the device's first window is saved, so the next run sends that window again.
+    assert state.cursors(integration, "a1") == {"GPS": before(ts(0))}
+    sent.side_effect = None
+    sent.reset_mock()
+    await pull(integration)
+    assert times(sent) == [ts(0)]
+    assert state.cursors(integration, "a1") == {"GPS": ts(0)}
 
 
 # Session token
@@ -1066,7 +1072,7 @@ async def test_a_batch_gundi_rejects_whole_is_held_then_skipped_after_a_day(drui
     assert result["observations_held"] == 1
     assert result["observations_rejected"] == 0
     assert result["observations_sent"] == 2
-    assert state.cursors(integration, "a1") == {"ARGOS": ts(0)}
+    assert state.cursors(integration, "a1") == {"GPS": before(ts(0)), "ARGOS": ts(0)}  # GPS: its window start
     assert any(title.startswith("Gundi rejected 1 of 1 new GPS observations of device a1")
                for title in warning_titles(warnings))
 
@@ -1088,6 +1094,24 @@ async def test_a_batch_gundi_rejects_whole_is_held_then_skipped_after_a_day(drui
 
 
 @pytest.mark.asyncio
+async def test_a_held_first_window_is_sent_again_with_the_fixes_that_came_in_meanwhile(druid, state, sent, warnings,
+                                                                                      integration):
+    druid.add_device("a1")
+    druid.add_fix("gps", "a1", ts(0))
+    sent.side_effect = _rejects_where(lambda o: True, 422)
+    with pytest.raises(GundiAPIError):
+        await pull(integration, latest_fixes_for_new_devices=1)
+    druid.add_fix("gps", "a1", ts(1))  # a newer fix would push the held one out of a fresh latest window
+    sent.side_effect = None
+    sent.reset_mock()
+
+    await pull(integration, latest_fixes_for_new_devices=1)
+
+    assert times(sent) == [ts(0), ts(1)]  # the held fix is retried, not skipped, well inside the hold
+    assert state.cursors(integration, "a1") == {"GPS": ts(1)}
+
+
+@pytest.mark.asyncio
 async def test_a_kind_gundi_refuses_is_held_while_the_other_is_accepted(druid, state, sent, warnings, integration):
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))
@@ -1099,7 +1123,7 @@ async def test_a_kind_gundi_refuses_is_held_while_the_other_is_accepted(druid, s
     # Gundi accepting GPS says nothing about ARGOS data, so the ARGOS fixes are not dropped.
     assert result["observations_sent"] == 1
     assert result["observations_held"] == 1
-    assert state.cursors(integration, "a1") == {"GPS": ts(0)}
+    assert state.cursors(integration, "a1") == {"GPS": ts(0), "ARGOS": before(ts(0))}  # ARGOS: its window start
 
 
 @pytest.mark.asyncio
