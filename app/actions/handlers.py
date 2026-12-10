@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
@@ -773,13 +774,13 @@ class _ObservationsPuller:
                              self.integration_id)
 
     async def run(self, devices: List[Device]) -> dict:
-        queue = list(devices)
+        queue = deque(devices)
         started: set = set()
         finished: set = set()
 
         async def worker():
             while queue and not self._time_is_up():
-                device = queue.pop(0)
+                device = queue.popleft()
                 started.add(device.id)
                 await self.pull_device(device)
                 if device.id not in self.timed_out:
