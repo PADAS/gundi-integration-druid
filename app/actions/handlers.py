@@ -329,12 +329,13 @@ def _observation(device: Device, kind: FixKind, fix: Dict[str, Any], status: Dic
         "recorded_at": recorded_at.isoformat(),
         "location": {"lat": lat, "lon": lon},
         # Built in v1's order, later keys overwriting earlier ones: a status value with the same
-        # name as a fix value (e.g. "temperature") wins.
+        # name as a fix value (e.g. "temperature") wins. The survival values keep Druid's own names,
+        # "survive" and "survive_time" (v1 sent them as "survivor_number" and "survivor_time").
         "additional": {"source": kind.label, **fix, **status["device"], **status["env"],
                        "battery_level": status["env"].get("battery_power"),
                        "temperature": status["env"].get("temperature"),
-                       "survivor_number": status["survive"],
-                       "survivor_time": status["survive_time"]},
+                       "survive": status["survive"],
+                       "survive_time": status["survive_time"]},
     }
 
 

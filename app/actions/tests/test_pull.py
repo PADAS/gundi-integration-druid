@@ -229,14 +229,14 @@ async def test_first_run_sends_a_fix_as_v1_shaped_it(druid, state, sent, warning
             "signal_strength": -71, "firmware": 1005,
             "battery_power": 84, "temperature": 21.5,
             "battery_level": 84,
-            "survivor_number": 0,
-            "survivor_time": None,
+            "survive": 0,
+            "survive_time": None,
         },
     }]
     assert list(observations(sent)[0]["additional"]) == [
         "source", "timestamp", "latitude", "longitude", "hdop", "vdop", "battery_voltage", "speed",
         "signal_strength", "firmware", "battery_power", "temperature", "battery_level",
-        "survivor_number", "survivor_time"]
+        "survive", "survive_time"]
     assert state.cursors(integration, "61a0c3") == {"GPS": "2026-12-01T10:00:00.000Z"}
     assert result == {"devices": 1, "observations_sent": 1, "observations_rejected": 0, "observations_held": 0,
                       "devices_skipped": 0, "devices_left_for_next_run": 0, "devices_partly_read": 0}
@@ -416,7 +416,7 @@ async def test_a_device_whose_detail_is_forbidden_still_sends_its_fixes(druid, s
     await pull(integration)
 
     additional = observations(sent)[0]["additional"]
-    assert [additional[k] for k in ("battery_level", "temperature", "survivor_number", "survivor_time")] == [None] * 4
+    assert [additional[k] for k in ("battery_level", "temperature", "survive", "survive_time")] == [None] * 4
 
 
 @pytest.mark.asyncio
@@ -488,7 +488,7 @@ async def test_server_errors_are_retried(druid, state, sent, warnings, integrati
 
     await pull(integration)
 
-    assert observations(sent)[0]["additional"]["survivor_number"] == 1
+    assert observations(sent)[0]["additional"]["survive"] == 1
 
 
 @pytest.mark.asyncio
@@ -724,14 +724,14 @@ async def test_wrong_credentials_leave_no_password_in_the_activity_log(druid, st
 # Exact feature examples
 
 @pytest.mark.asyncio
-async def test_survivor_values_are_kept_as_druid_sent_them(druid, state, sent, warnings, integration):
+async def test_survive_values_are_kept_as_druid_sent_them(druid, state, sent, warnings, integration):
     # Placeholders are filtered from status_device and status_env only, as in v1.
     druid.add_device("a1", detail={"survive": -99999, "survive_time": -99999})
     druid.add_fix("gps", "a1", ts(0))
     await pull(integration)
     additional = observations(sent)[0]["additional"]
-    assert additional["survivor_number"] == -99999
-    assert additional["survivor_time"] == -99999
+    assert additional["survive"] == -99999
+    assert additional["survive_time"] == -99999
 
 
 @pytest.mark.asyncio
