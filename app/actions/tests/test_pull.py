@@ -1112,6 +1112,35 @@ async def test_a_held_first_window_is_sent_again_with_the_fixes_that_came_in_mea
 
 
 @pytest.mark.asyncio
+async def test_no_gundi_request_starts_after_send_by(druid, state, sent, warnings, integration):
+    druid.add_device("a1")
+    for minute in range(200):
+        druid.add_fix("gps", "a1", ts(minute % 60, hour=10 + minute // 60))
+    started_at = []
+
+    async def send(observations, **kwargs):
+        started_at.append(druid.clock)
+        if len(started_at) == 1:
+            raise GundiAPIError(422, "rejected")  # the whole batch: it is split in two
+        if len(started_at) == 2:
+            druid.clock = handlers.settings.MAX_ACTION_EXECUTION_TIME  # the first half takes the time left
+        return {}
+    sent.side_effect = send
+    _, send_by = handlers._deadlines(0.0)
+
+    result = await pull(integration, latest_fixes_for_new_devices=200)
+
+    assert [at for at in started_at if at >= send_by] == []  # the second half waits for the next run
+    assert result["devices_partly_read"] == 1
+    assert state.cursors(integration, "a1") == {"GPS": before(ts(0))}  # the batch is sent whole next run
+    druid.clock = 0.0
+    sent.side_effect = None
+    sent.reset_mock()
+    await pull(integration, latest_fixes_for_new_devices=200)
+    assert len(observations(sent)) == 200
+
+
+@pytest.mark.asyncio
 async def test_a_kind_gundi_refuses_is_held_while_the_other_is_accepted(druid, state, sent, warnings, integration):
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))

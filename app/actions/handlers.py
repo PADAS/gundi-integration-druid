@@ -467,7 +467,8 @@ class _ObservationsPuller:
         """Post observations to Gundi in requests of OBSERVATIONS_BATCH_SIZE at most.
 
         Returns the requests Gundi rejected, each as small as splitting got it (see
-        GUNDI_REJECTED_DATA_STATUSES), and its last error. Raises _SendTimeUp if splitting reached send-by.
+        GUNDI_REJECTED_DATA_STATUSES), and its last error. Raises _SendTimeUp if send-by comes before a
+        request: a batch cut off that way is sent again next run, its accepted requests included.
         """
         rejected: List[List[dict]] = []
         error: Optional[Exception] = None
@@ -478,6 +479,10 @@ class _ObservationsPuller:
         return rejected, error
 
     async def _post_chunk(self, chunk: List[dict]) -> Tuple[List[List[dict]], Optional[Exception]]:
+        # Checked before every request, each chunk of a batch and each half of a split one included:
+        # STOP_SENDING_BEFORE_LIMIT_SECONDS leaves room for one request only.
+        if _clock() >= self.send_by:
+            raise _SendTimeUp()
         try:
             await send_observations_to_gundi(observations=chunk, integration_id=self.integration_id)
         except Exception as e:
@@ -485,8 +490,6 @@ class _ObservationsPuller:
             if status not in GUNDI_REJECTED_DATA_STATUSES:
                 raise
             if len(chunk) > 1 and self.split_requests_left >= 2:
-                if _clock() >= self.send_by:
-                    raise _SendTimeUp() from e
                 self.split_requests_left -= 2
                 half = len(chunk) // 2
                 first, first_error = await self._post_chunk(chunk[:half])
