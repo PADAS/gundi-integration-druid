@@ -292,9 +292,10 @@ async def get_fixes_since(endpoint: str, token: str, kind: FixKind, device_id: s
                           timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> FixPage:
     """One page of a device's fixes of one kind after `cursor` (a Druid timestamp), oldest first.
 
-    Whether Druid includes the fix at the cursor itself is unknown, so callers must drop fixes at or
-    before it. The returned cursor is the page's newest timestamp, or None when the page has no fix
-    with a readable timestamp.
+    Druid returns only fixes strictly after `cursor` (checked against the live API, 2026-12-10), so a
+    caller that needs fixes at a timestamp asks from just before it and drops what it already read.
+    Callers still drop fixes at or before the cursor rather than rely on that. The returned cursor is
+    the page's newest timestamp, or None when the page has no fix with a readable timestamp.
     """
     what = f"{kind.label} fixes"
     body = await _get_json(endpoint, _fixes_path(kind, device_id, cursor), token=token, what=what,

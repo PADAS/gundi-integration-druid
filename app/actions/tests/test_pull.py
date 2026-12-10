@@ -201,6 +201,11 @@ def ts(minute, hour=10):
     return f"2026-12-01T{hour:02d}:{minute:02d}:00.000Z"
 
 
+def before(timestamp):
+    """The time a page is asked from to re-read the fixes at a cursor: just before it (Druid's cursor is exclusive)."""
+    return handlers._just_before(timestamp)
+
+
 # First run and later runs
 
 @pytest.mark.asyncio
@@ -280,8 +285,9 @@ async def test_later_runs_send_only_new_fixes_with_a_cursor_per_kind(druid, stat
 
     assert times(sent, kind="GPS") == [ts(30, 10)]
     assert times(sent, kind="ARGOS") == [ts(0, 9)]
-    assert ("GET", f"/api/v2/gps/device/a1/page/{ts(0, 10)}") in druid.requests
-    assert ("GET", f"/api/v2/argos_location/device/a1/page/{ts(0, 8)}") in druid.requests
+    # Asked from just before each cursor, as Druid leaves out fixes at the time asked for.
+    assert ("GET", f"/api/v2/gps/device/a1/page/{before(ts(0, 10))}") in druid.requests
+    assert ("GET", f"/api/v2/argos_location/device/a1/page/{before(ts(0, 8))}") in druid.requests
 
 
 @pytest.mark.asyncio
@@ -330,7 +336,7 @@ async def test_all_pages_after_the_cursor_are_read(druid, state, sent, warnings,
 
 @pytest.mark.asyncio
 async def test_pages_are_capped_per_run_and_continue_next_run(druid, state, sent, warnings, integration, mocker):
-    mocker.patch.object(client, "PAGE_SIZE", 2)
+    mocker.patch.object(client, "PAGE_SIZE", 3)  # each page re-reads the fix at the cursor, then two new
     mocker.patch.object(handlers, "MAX_FIX_PAGES", 2)
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))
@@ -653,21 +659,21 @@ def test_pull_runs_every_five_minutes():
 @pytest.mark.asyncio
 async def test_a_slow_device_stops_reading_pages_at_the_deadline_and_resumes_next_run(druid, state, sent, warnings,
                                                                                     integration, mocker):
-    mocker.patch.object(client, "PAGE_SIZE", 2)
+    mocker.patch.object(client, "PAGE_SIZE", 3)  # each page re-reads the fix at the cursor, then two new
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))
     await pull(integration)
     for minute in range(1, 6):
         druid.add_fix("gps", "a1", ts(minute))
     sent.reset_mock()
-    druid.time_runs_out_after = f"/api/v2/gps/device/a1/page/{ts(0)}"
+    druid.time_runs_out_after = f"/api/v2/gps/device/a1/page/{before(ts(0))}"
 
     result = await pull(integration)
 
     assert times(sent) == [ts(1), ts(2)]
     assert state.cursors(integration, "a1")["GPS"] == ts(2)
     assert result["devices_partly_read"] == 1
-    assert ("GET", f"/api/v2/gps/device/a1/page/{ts(2)}") not in druid.requests
+    assert ("GET", f"/api/v2/gps/device/a1/page/{before(ts(2))}") not in druid.requests
     assert any("with fixes left to read" in title for title in warning_titles(warnings))
 
     druid.clock, druid.time_runs_out_after = 0.0, None
@@ -786,10 +792,11 @@ async def test_the_resume_point_is_saved_when_the_run_fails(druid, state, sent, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inclusive", [False, True], ids=["druid", "inclusive"])
 async def test_fixes_sharing_the_cursor_timestamp_across_pages_are_all_sent_once(druid, state, sent, warnings,
-                                                                                integration, mocker):
+                                                                                integration, mocker, inclusive):
     mocker.patch.object(client, "PAGE_SIZE", 2)
-    druid.inclusive_cursor = True
+    druid.inclusive_cursor = inclusive  # Druid's own cursor is exclusive
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))
     await pull(integration)
@@ -828,14 +835,14 @@ async def test_devices_sharing_a_name_keep_separate_cursors(druid, state, sent, 
 @pytest.mark.asyncio
 async def test_observations_sent_counts_pages_sent_before_a_device_fails(druid, state, sent, warnings, integration,
                                                                          mocker):
-    mocker.patch.object(client, "PAGE_SIZE", 2)
+    mocker.patch.object(client, "PAGE_SIZE", 3)  # each page re-reads the fix at the cursor, then two new
     for device_id in ("a1", "b2"):
         druid.add_device(device_id)
         druid.add_fix("gps", device_id, ts(0))
     await pull(integration)
     for minute in range(1, 6):
         druid.add_fix("gps", "a1", ts(minute))
-    druid.fail(f"/api/v2/gps/device/a1/page/{ts(2)}", 500)
+    druid.fail(f"/api/v2/gps/device/a1/page/{before(ts(2))}", 500)
     druid.fail("/api/v2/argos_location/device/a1/", 500)
     sent.reset_mock()
 
@@ -846,9 +853,11 @@ async def test_observations_sent_counts_pages_sent_before_a_device_fails(druid, 
 
 
 @pytest.mark.asyncio
-async def test_a_full_page_at_the_cursor_timestamp_is_stepped_past(druid, state, sent, warnings, integration, mocker):
+@pytest.mark.parametrize("inclusive", [False, True], ids=["druid", "inclusive"])
+async def test_a_full_page_at_the_cursor_timestamp_is_stepped_past(druid, state, sent, warnings, integration, mocker,
+                                                                  inclusive):
     mocker.patch.object(client, "PAGE_SIZE", 2)
-    druid.inclusive_cursor = True
+    druid.inclusive_cursor = inclusive  # Druid's own cursor is exclusive
     druid.add_device("a1")
     druid.add_fix("gps", "a1", ts(0))
     await pull(integration)

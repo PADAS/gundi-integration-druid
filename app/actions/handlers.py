@@ -353,8 +353,8 @@ def _fingerprint(fix: Dict[str, Any]) -> str:
 _DRUID_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.(\d{1,6}))?(Z|[+-]\d\d:?\d\d)?$")
 
 
-def _just_after(stamp: str) -> Optional[str]:
-    """A Druid timestamp moved on by 1 ms, or one unit of its own precision when that is finer.
+def _step(stamp: str, direction: int) -> Optional[str]:
+    """A Druid timestamp moved by 1 ms, or one unit of its own precision when that is finer.
 
     Never by more than 1 ms, so a timestamp written to whole seconds doesn't step past fixes inside
     that second whose timestamps carry a fraction. Written as Druid writes them, with at least
@@ -368,18 +368,26 @@ def _just_after(stamp: str) -> Optional[str]:
         return None
     fraction, offset = match.groups()
     digits = max(len(fraction or ""), 3)
-    after = parsed + timedelta(microseconds=10 ** (6 - digits))
-    written = (after.strftime(f"%Y-%m-%d{stamp[10]}%H:%M:%S") + "." + f"{after.microsecond:06d}"[:digits]
+    moved = parsed + direction * timedelta(microseconds=10 ** (6 - digits))
+    written = (moved.strftime(f"%Y-%m-%d{stamp[10]}%H:%M:%S") + "." + f"{moved.microsecond:06d}"[:digits]
                + (offset or ""))
-    return written if client.parse_timestamp(written) == after else None
+    return written if client.parse_timestamp(written) == moved else None
+
+
+def _just_after(stamp: str) -> Optional[str]:
+    return _step(stamp, 1)
+
+
+def _just_before(stamp: str) -> Optional[str]:
+    return _step(stamp, -1)
 
 
 def _batches(new: list):
     """The new fixes, oldest first, in batches of about OBSERVATIONS_BATCH_SIZE, cut only where the timestamp changes.
 
-    A run that stops between two batches then leaves no timestamp partly sent: reading the rest of one
-    would rely on Druid returning the fixes at the cursor itself. A batch runs past the size to finish
-    its last timestamp; it is still posted to Gundi in requests of OBSERVATIONS_BATCH_SIZE at most.
+    A run that stops between two batches then leaves no timestamp partly sent. A batch runs past the
+    size to finish its last timestamp; it is still posted to Gundi in requests of OBSERVATIONS_BATCH_SIZE
+    at most.
     """
     batch: list = []
     for item in new:
@@ -393,6 +401,20 @@ def _batches(new: list):
 
 def _device_state_id(device: Device) -> str:
     return f"device:{device.id}"
+
+
+def _request_from(state: dict) -> str:
+    """Where to ask Druid for fixes from, given a saved cursor.
+
+    Druid returns only fixes strictly after the time asked for. When some fixes at the cursor's own
+    timestamp were read (`at_cursor`), the page may have ended partway through them, so ask from just
+    before it: _send_fixes drops the ones already read. A cursor with none read at it (stepped past a
+    full page, or just before a new device's first window) is asked for as it is.
+    """
+    cursor = state["cursor"]
+    if state.get("at_cursor") and not state.get("all_read_at_cursor"):
+        return _just_before(cursor) or cursor
+    return cursor
 
 
 class _Read(NamedTuple):
@@ -603,7 +625,7 @@ class _ObservationsPuller:
             if asked_from is None:
                 await self._stuck(device, kind, state["cursor"], "the saved cursor is not a time")
                 return
-            page = await self.session.call(client.get_fixes_since, kind, device.id, state["cursor"],
+            page = await self.session.call(client.get_fixes_since, kind, device.id, _request_from(state),
                                            limit=client.PAGE_SIZE)
             read, outcome = await self._send_fixes(device, kind, page.fixes, status, state, cursors)
             if outcome != SENT:
