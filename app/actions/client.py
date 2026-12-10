@@ -192,8 +192,12 @@ def _url(endpoint: str, path: str) -> str:
     return f"{endpoint.rstrip('/')}/{path.lstrip('/')}"
 
 
-async def _send(method: str, url: str, *, what: str, timeout: httpx.Timeout, **kwargs) -> httpx.Response:
+async def _send(method: str, url: str, *, what: str, timeout: httpx.Timeout,
+                http: Optional[httpx.AsyncClient] = None, **kwargs) -> httpx.Response:
+    """One request, on `http` when given so a run's requests share its connections, else on a client of its own."""
     try:
+        if http is not None:
+            return await http.request(method, url, timeout=timeout, **kwargs)
         async with httpx.AsyncClient(timeout=timeout) as client:
             return await client.request(method, url, **kwargs)
     except (httpx.TransportError, httpx.DecodingError) as e:
@@ -201,10 +205,10 @@ async def _send(method: str, url: str, *, what: str, timeout: httpx.Timeout, **k
 
 
 async def login(endpoint: str, username: str, password: str, *,
-                timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> str:
+                timeout: httpx.Timeout = DEFAULT_TIMEOUT, http: Optional[httpx.AsyncClient] = None) -> str:
     """Log in and return the session token."""
     response = await _send(
-        "POST", _url(endpoint, "/api/v2/login"), what="login", timeout=timeout,
+        "POST", _url(endpoint, "/api/v2/login"), what="login", timeout=timeout, http=http,
         json={"username": username, "password": hash_password(username, password)})
     if response.status_code in (401, 403):
         raise DruidAuthError(status_code=response.status_code)
@@ -221,9 +225,9 @@ async def login(endpoint: str, username: str, password: str, *,
 
 
 async def _get_json(endpoint: str, path: str, *, token: str, what: str, limit: int, sort: str,
-                    timeout: httpx.Timeout) -> Any:
+                    timeout: httpx.Timeout, http: Optional[httpx.AsyncClient] = None) -> Any:
     headers = {TOKEN_HEADER: token, LIMIT_HEADER: str(limit), SORT_HEADER: sort}
-    response = await _send("GET", _url(endpoint, path), what=what, timeout=timeout, headers=headers)
+    response = await _send("GET", _url(endpoint, path), what=what, timeout=timeout, http=http, headers=headers)
     if not 200 <= response.status_code < 300:
         rejection = _REJECTIONS.get(response.status_code, DruidRequestRejected)
         raise rejection(what=what, status_code=response.status_code)
@@ -243,24 +247,26 @@ def _as_list(body: Any, what: str) -> list:
     return body
 
 
-async def get_devices(endpoint: str, token: str, *, timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> DeviceList:
+async def get_devices(endpoint: str, token: str, *, timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+                      http: Optional[httpx.AsyncClient] = None) -> DeviceList:
     """The account's devices.
 
     Read as one page of PAGE_SIZE, as v1 did: how Druid pages the device list is unknown, so a full
     page is flagged (`full_page`) rather than guessed past.
     """
     body = await _get_json(endpoint, "/api/v2/device/page/", token=token, what="device list",
-                           limit=PAGE_SIZE, sort=OLDEST_FIRST, timeout=timeout)
+                           limit=PAGE_SIZE, sort=OLDEST_FIRST, timeout=timeout, http=http)
     records = _as_list(body, "device list")
     devices = [device for device in map(device_from_record, records) if device]
     return DeviceList(devices, unreadable=len(records) - len(devices), full_page=len(records) >= PAGE_SIZE)
 
 
 async def get_device_detail(endpoint: str, token: str, device_id: str, *,
-                            timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+                            timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+                            http: Optional[httpx.AsyncClient] = None) -> Dict[str, Any]:
     """A device's detail: `status_device`, `status_env`, `survive` and `survive_time` among others."""
     body = await _get_json(endpoint, f"/api/v2/device/id/{device_id}", token=token, what="device detail",
-                           limit=PAGE_SIZE, sort=OLDEST_FIRST, timeout=timeout)
+                           limit=PAGE_SIZE, sort=OLDEST_FIRST, timeout=timeout, http=http)
     if body is None:
         return {}
     if not isinstance(body, dict):
@@ -279,17 +285,19 @@ def _fixes(body: Any, what: str) -> List[Dict[str, Any]]:
 
 async def get_latest_fixes(endpoint: str, token: str, kind: FixKind, device_id: str, *,
                            limit: int = LATEST_FIXES_LIMIT,
-                           timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> List[Dict[str, Any]]:
+                           timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+                           http: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
     """A device's most recent fixes of one kind, newest first: for a device seen for the first time."""
     what = f"{kind.label} fixes"
     body = await _get_json(endpoint, _fixes_path(kind, device_id, None), token=token, what=what,
-                           limit=limit, sort=NEWEST_FIRST, timeout=timeout)
+                           limit=limit, sort=NEWEST_FIRST, timeout=timeout, http=http)
     return _fixes(body, what)
 
 
 async def get_fixes_since(endpoint: str, token: str, kind: FixKind, device_id: str, cursor: str, *,
                           limit: int = PAGE_SIZE,
-                          timeout: httpx.Timeout = DEFAULT_TIMEOUT) -> FixPage:
+                          timeout: httpx.Timeout = DEFAULT_TIMEOUT,
+                          http: Optional[httpx.AsyncClient] = None) -> FixPage:
     """One page of a device's fixes of one kind after `cursor` (a Druid timestamp), oldest first.
 
     Druid returns only fixes strictly after `cursor` (checked against the live API, 2026-12-10), so a
@@ -299,7 +307,7 @@ async def get_fixes_since(endpoint: str, token: str, kind: FixKind, device_id: s
     """
     what = f"{kind.label} fixes"
     body = await _get_json(endpoint, _fixes_path(kind, device_id, cursor), token=token, what=what,
-                           limit=limit, sort=OLDEST_FIRST, timeout=timeout)
+                           limit=limit, sort=OLDEST_FIRST, timeout=timeout, http=http)
     fixes = _fixes(body, what)
     newest = None
     for fix in fixes:

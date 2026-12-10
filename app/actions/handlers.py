@@ -255,9 +255,11 @@ class _OutOfTime(Exception):
 class _Session:
     """Druid calls with a session token: kept between runs, renewed once when Druid refuses it."""
 
-    def __init__(self, integration_id: str, credentials: Credentials):
+    def __init__(self, integration_id: str, credentials: Credentials, http: Optional[httpx.AsyncClient] = None):
         self.integration_id = integration_id
         self.credentials = credentials
+        # One client for the run, so Druid calls reuse its connections rather than opening one each.
+        self.http = http
         # The cache key changes with the account, password or API root, so a token is never used
         # for other credentials than the ones it was issued for.
         identity = "|".join([credentials.endpoint, credentials.username,
@@ -284,7 +286,7 @@ class _Session:
 
     async def _login(self) -> str:
         token = await _with_retries(client.login, self.credentials.endpoint, self.credentials.username,
-                                    self.credentials.password)
+                                    self.credentials.password, http=self.http)
         await state_manager.set_state(self.integration_id, TOKEN_ACTION_ID, {"token": token, "issued_at": time.time()},
                                       source_id=self.cache_key)
         return token
@@ -296,6 +298,7 @@ class _Session:
         return self._token
 
     async def call(self, func, *args, **kwargs):
+        kwargs.setdefault("http", self.http)
         token = await self._get_token()
         try:
             return await _with_retries(func, self.credentials.endpoint, token, *args, **kwargs)
@@ -844,7 +847,14 @@ def _shared_names(devices: List[Device]) -> Dict[str, List[str]]:
 
 async def _pull_observations(integration_id: str, credentials: Credentials, config: PullObservationsConfig,
                              deadline: float, send_by: float) -> dict:
-    session = _Session(integration_id, credentials)
+    # A stale pooled connection fails as DruidConnectionError, which is retried on a fresh one.
+    async with httpx.AsyncClient(timeout=client.DEFAULT_TIMEOUT) as http:
+        return await _pull_with(_Session(integration_id, credentials, http), integration_id, config, deadline,
+                                send_by)
+
+
+async def _pull_with(session: _Session, integration_id: str, config: PullObservationsConfig,
+                     deadline: float, send_by: float) -> dict:
     puller = _ObservationsPuller(integration_id, session, config, deadline, send_by)
     try:
         try:

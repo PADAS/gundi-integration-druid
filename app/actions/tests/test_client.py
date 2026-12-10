@@ -335,6 +335,35 @@ async def test_get_fixes_since_without_fixes():
     assert page == client.FixPage(fixes=[], cursor=None)
 
 
+# A shared client
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_calls_given_a_client_share_it():
+    respx.get(f"{ENDPOINT}/api/v2/device/page/").mock(return_value=httpx.Response(200, json=[{"id": "a1"}]))
+    respx.get(f"{ENDPOINT}/api/v2/device/id/a1").mock(return_value=httpx.Response(200, json={"survive": 1}))
+    async with httpx.AsyncClient() as http:
+        sent = []
+
+        async def hook(request):
+            sent.append(request.url.path)
+        http.event_hooks["request"] = [hook]
+        assert [d.id for d in await client.get_devices(ENDPOINT, TOKEN, http=http)] == ["a1"]
+        assert await client.get_device_detail(ENDPOINT, TOKEN, "a1", http=http) == {"survive": 1}
+    assert sent == ["/api/v2/device/page/", "/api/v2/device/id/a1"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_dropped_connection_on_a_shared_client_is_a_connection_error_and_the_client_still_works():
+    respx.get(f"{ENDPOINT}/api/v2/device/page/").mock(
+        side_effect=[httpx.RemoteProtocolError("Server disconnected"), httpx.Response(200, json=[{"id": "a1"}])])
+    async with httpx.AsyncClient() as http:
+        with pytest.raises(client.DruidConnectionError):
+            await client.get_devices(ENDPOINT, TOKEN, http=http)
+        assert [d.id for d in await client.get_devices(ENDPOINT, TOKEN, http=http)] == ["a1"]
+
+
 def test_client_does_not_import_gundi_or_template_code():
     # Policy: the client is independent of Gundi and of the template (app/services, settings).
     tree = ast.parse(open(client.__file__).read())

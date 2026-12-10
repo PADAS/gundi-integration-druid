@@ -75,6 +75,8 @@ class FakeDruid:
         if path == self.time_runs_out_after:
             self.clock = self.clock_jumps_to
         if (status := self._failure(path)) is not None:
+            if isinstance(status, Exception):
+                raise status  # e.g. a dropped connection
             return httpx.Response(status)
         if path == "/api/v2/login":
             self.logins += 1
@@ -818,6 +820,22 @@ async def test_fixes_sharing_the_cursor_timestamp_across_pages_are_all_sent_once
     sent.reset_mock()
     await pull(integration)
     assert observations(sent) == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_makes_its_druid_calls_on_one_http_client(druid, state, sent, warnings, integration, mocker):
+    for device_id in ("a1", "b2", "c3"):
+        druid.add_device(device_id)
+        druid.add_fix("gps", device_id, ts(0))
+    druid.fail("/api/v2/device/id/b2", httpx.RemoteProtocolError("Server disconnected"), None)  # a stale connection
+    created = mocker.patch.object(httpx, "AsyncClient", wraps=httpx.AsyncClient)
+
+    result = await pull(integration)
+
+    assert created.call_count == 1  # not one per request
+    assert len(druid.requests) == 1 + 1 + 3 * 3 + 1  # login, devices, (detail, GPS, ARGOS) each, b2's retry
+    assert result["observations_sent"] == 3  # the dropped connection was retried, not a skipped device
+    assert result["devices_skipped"] == 0
 
 
 @pytest.mark.asyncio
