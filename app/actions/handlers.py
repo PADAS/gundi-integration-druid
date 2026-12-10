@@ -1,9 +1,12 @@
 import asyncio
+import functools
 import hashlib
+import json
 import logging
+import re
 import time
-from datetime import datetime
-from typing import Any, Dict, List, NamedTuple, Optional
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -22,10 +25,11 @@ from app.services.errors import (
     IntegrationConnectionError,
     IntegrationError,
     IntegrationRateLimitError,
+    source_status_code,
 )
-from app.services.gundi import send_observations_to_gundi
+from app.services.gundi import GUNDI_API_RETRY, send_observations_to_gundi
 from app.services.state import IntegrationStateManager
-from app.services.utils import find_config_for_action, generate_batches
+from app.services.utils import find_config_for_action
 from . import client
 from .client import (
     Device,
@@ -48,13 +52,21 @@ state_manager = IntegrationStateManager()
 
 PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 # State kept under the pull action, each under its own source_id:
-#   <device mark>        {"GPS": <Druid timestamp>, "ARGOS": <Druid timestamp>}: the newest fix sent, per kind
+#   "device:<Druid id>"  per kind (GPS, ARGOS): {"cursor": <Druid timestamp of the newest fix read>,
+#                        "at_cursor": [fingerprints of the fixes read at that exact timestamp]}, and
+#                        while Gundi rejects the next batch whole, "held_since": <epoch seconds>; a cursor
+#                        moved from the first version also has "all_read_at_cursor": true. Both go once it moves.
+#                        Keyed by Druid's internal id, which is unique: two devices may share a name.
+#   "<device name>"      {"GPS": <timestamp>, ...}, as the first version saved it: moved to "device:<id>" when read
 #   RUN_LOCK_SOURCE_ID   held while a pull runs, so a slow run is never overlapped by the next one
-#   RESUME_SOURCE_ID     {"device": <mark>}: where a run that ran out of time stopped, for the next run to start
+#   RESUME_SOURCE_ID     {"device": <Druid id>}: the first device a run didn't start, for the next run to start with
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 RESUME_SOURCE_ID = "__pull_observations_resume__"
 # Druid session tokens, kept between runs as v1 did (v1 kept them 48 hours in Redis).
 TOKEN_ACTION_ID = "druid_session"
+# A kept token older than this is not used. The template's state manager can't give it a TTL, so the
+# entry itself stays in Redis until the next login for the same credentials overwrites it.
+TOKEN_MAX_AGE_SECONDS = 48 * 3600
 
 # Retries within a run, for failures that may pass: Druid unreachable, throttling, server errors.
 RETRY_ATTEMPTS = 3
@@ -66,9 +78,17 @@ DEVICE_CONCURRENCY = 4
 # Fix pages read per device and kind in one run; the rest are read on the next runs.
 MAX_FIX_PAGES = 10
 OBSERVATIONS_BATCH_SIZE = 200
-# No device is started later than this into a run, leaving time to finish the ones started before
-# the runner's limit (MAX_ACTION_EXECUTION_TIME).
-STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS = 120
+# No batch is sent to Gundi later than this before the runner's limit (MAX_ACTION_EXECUTION_TIME):
+# room for the Gundi retry loop (its timeout plus its longest wait; see app/services/gundi.py) and the
+# cursor save after it. A send that hangs on its request timeouts can still outlast this, but the
+# cursor is saved after each batch, so a run cut off by the runner sends at most that one batch again
+# (see _batches).
+STOP_SENDING_BEFORE_LIMIT_SECONDS = int(GUNDI_API_RETRY["timeout"] + GUNDI_API_RETRY["wait_max"]) + 30
+# No Druid call is started later than this before the runner's limit. A call in flight then ends
+# within one retry budget, as a token renewal checks the deadline before its login and again before
+# the call is repeated, so well before the limit. Reading stops before sending does, so a page read
+# just before its deadline is still sent; one that comes in past send-by is read again next run.
+STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS = STOP_SENDING_BEFORE_LIMIT_SECONDS + 30
 # The lock outlives the runner's limit, after which the runner cancels the run, so a live run's
 # lock never expires and a run never releases a lock a later run has taken.
 RUN_LOCK_TTL_MARGIN_SECONDS = 60
@@ -81,6 +101,28 @@ UNREACHABLE = (httpx.ConnectError, httpx.ConnectTimeout)
 
 def _clock() -> float:
     return time.monotonic()
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_short_limit(limit: float, kept: float):
+    """Logged once per process for each limit, not on every run: the limit only changes per deployment."""
+    logger.warning("MAX_ACTION_EXECUTION_TIME (%s s) is short for a pull, which keeps %s s in hand for slow "
+                   "calls; keeping %.0f s instead.", limit, STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS, kept)
+
+
+def _deadlines(started_at: float) -> Tuple[float, float]:
+    """When a run stops starting Druid calls, and when it stops sending to Gundi.
+
+    MAX_ACTION_EXECUTION_TIME is set per deployment. When it is under twice the time a run keeps in
+    hand, both margins shrink to fit in half of it, so the run still pulls devices; a slow Druid or
+    Gundi may then outlast the limit.
+    """
+    limit = settings.MAX_ACTION_EXECUTION_TIME
+    scale = min(1.0, limit / 2 / STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS)
+    if scale < 1:
+        _warn_short_limit(limit, STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS * scale)
+    return (started_at + limit - STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS * scale,
+            started_at + limit - STOP_SENDING_BEFORE_LIMIT_SECONDS * scale)
 
 
 class Credentials(NamedTuple):
@@ -179,6 +221,36 @@ async def _with_retries(func, *args, **kwargs):
             return await func(*args, **kwargs)
 
 
+# Gundi statuses that reject the observations sent rather than the integration. A rejected request
+# is split in halves and sent again, so only the observations Gundi refuses are rejected. Then, for
+# one batch (one device, one kind):
+#   - some of it accepted: Gundi takes that device's and kind's data, so the rejected observations
+#     are bad data. They are skipped with a warning; sending them again would be rejected again.
+#   - all of it rejected: that may be Gundi's fault or the integration's rather than the data's. The
+#     batch is held: nothing is saved past it, and the kind stops for the run. It is sent again each
+#     run, and skipped once it has been rejected for SKIP_HELD_BATCH_AFTER_SECONDS, so one bad batch
+#     can't hold back a device's fixes for good. A run in which Gundi accepted nothing fails with
+#     Gundi's error.
+# Any other Gundi failure (its 401, 403 or 404 for the integration, a 5xx after retries) is the same
+# for every device, so it ends the run at once.
+GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
+GUNDI_TOO_LARGE_STATUS = 413
+# Extra requests a run may make splitting rejected requests, so a run doesn't make one request per
+# observation if Gundi refuses everything. Only observations rejected one by one count as bad data: a
+# request still rejected whole when the budget runs out leaves its batch held, not skipped. Splitting
+# also stops at send-by, leaving the batch to the next run.
+GUNDI_SPLIT_REQUESTS_PER_RUN = 50
+SKIP_HELD_BATCH_AFTER_SECONDS = 24 * 3600
+
+
+class _SendTimeUp(Exception):
+    """Splitting a rejected request reached send-by: the batch is left for the next run."""
+
+
+class _OutOfTime(Exception):
+    """A Druid call was given up on because the run's time for Druid calls is up."""
+
+
 class _Session:
     """Druid calls with a session token: kept between runs, renewed once when Druid refuses it."""
 
@@ -192,6 +264,11 @@ class _Session:
         self.cache_key = hashlib.sha256(identity.encode()).hexdigest()[:32]
         self._token: Optional[str] = None
         self._login_lock = asyncio.Lock()
+        # Past this, a refused token is not renewed and the call not repeated (_OutOfTime instead).
+        self.deadline: Optional[float] = None
+
+    def _time_is_up(self) -> bool:
+        return self.deadline is not None and _clock() >= self.deadline
 
     async def _get_token(self) -> str:
         if self._token:
@@ -199,13 +276,15 @@ class _Session:
         async with self._login_lock:
             if not self._token:
                 cached = await state_manager.get_state(self.integration_id, TOKEN_ACTION_ID, source_id=self.cache_key)
-                self._token = cached.get("token") or await self._login()
+                issued_at = cached.get("issued_at")
+                fresh = isinstance(issued_at, (int, float)) and 0 <= time.time() - issued_at < TOKEN_MAX_AGE_SECONDS
+                self._token = (cached.get("token") if fresh else None) or await self._login()
         return self._token
 
     async def _login(self) -> str:
         token = await _with_retries(client.login, self.credentials.endpoint, self.credentials.username,
                                     self.credentials.password)
-        await state_manager.set_state(self.integration_id, TOKEN_ACTION_ID, {"token": token},
+        await state_manager.set_state(self.integration_id, TOKEN_ACTION_ID, {"token": token, "issued_at": time.time()},
                                       source_id=self.cache_key)
         return token
 
@@ -220,7 +299,11 @@ class _Session:
         try:
             return await _with_retries(func, self.credentials.endpoint, token, *args, **kwargs)
         except DruidTokenExpired:
+            if self._time_is_up():
+                raise _OutOfTime() from None
             token = await self._renew(token)
+        if self._time_is_up():
+            raise _OutOfTime()
         try:
             return await _with_retries(func, self.credentials.endpoint, token, *args, **kwargs)
         except DruidTokenExpired as e:
@@ -255,28 +338,153 @@ def _observation(device: Device, kind: FixKind, fix: Dict[str, Any], status: Dic
     }
 
 
+def _fingerprint(fix: Dict[str, Any]) -> str:
+    """What tells a fix apart from others at the same timestamp: its position.
+
+    Only compared between fixes at one timestamp. Not the whole record: Druid may fill in or change
+    other values after a fix was first read, and the same fix must not then be sent again. Druid's
+    fix records carry no known id, so two fixes at one time and place count as one.
+    """
+    position = [_coordinate(fix.get("latitude")), _coordinate(fix.get("longitude"))]
+    return hashlib.sha256(json.dumps(position).encode()).hexdigest()[:16]
+
+
+_DRUID_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.(\d{1,6}))?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def _just_after(stamp: str) -> Optional[str]:
+    """A Druid timestamp moved on by 1 ms, or one unit of its own precision when that is finer.
+
+    Never by more than 1 ms, so a timestamp written to whole seconds doesn't step past fixes inside
+    that second whose timestamps carry a fraction. Written as Druid writes them, with at least
+    milliseconds. None when the timestamp has a shape this can't write back.
+    """
+    if not isinstance(stamp, str):
+        return None  # e.g. a number: Druid's timestamps parse from one, but it can't be written back
+    match = _DRUID_TIMESTAMP.match(stamp)
+    parsed = client.parse_timestamp(stamp)
+    if not match or parsed is None:
+        return None
+    fraction, offset = match.groups()
+    digits = max(len(fraction or ""), 3)
+    after = parsed + timedelta(microseconds=10 ** (6 - digits))
+    written = (after.strftime(f"%Y-%m-%d{stamp[10]}%H:%M:%S") + "." + f"{after.microsecond:06d}"[:digits]
+               + (offset or ""))
+    return written if client.parse_timestamp(written) == after else None
+
+
+def _batches(new: list):
+    """The new fixes, oldest first, in batches of about OBSERVATIONS_BATCH_SIZE, cut only where the timestamp changes.
+
+    A run that stops between two batches then leaves no timestamp partly sent: reading the rest of one
+    would rely on Druid returning the fixes at the cursor itself. A batch runs past the size to finish
+    its last timestamp; it is still posted to Gundi in requests of OBSERVATIONS_BATCH_SIZE at most.
+    """
+    batch: list = []
+    for item in new:
+        if len(batch) >= OBSERVATIONS_BATCH_SIZE and item[0] != batch[-1][0]:
+            yield batch
+            batch = []
+        batch.append(item)
+    if batch:
+        yield batch
+
+
+def _device_state_id(device: Device) -> str:
+    return f"device:{device.id}"
+
+
+class _Read(NamedTuple):
+    """What one batch of fixes moved the cursor to."""
+    cursor: Optional[str]           # the newest new fix's Druid timestamp, or None if nothing new was read
+    at_cursor: List[str]            # fingerprints of every fix read at that timestamp
+
+
+# What _send_fixes did with the new fixes.
+SENT, OUT_OF_TIME, HELD = "sent", "out of time", "held"
+
+
 class _ObservationsPuller:
-    def __init__(self, integration_id: str, session: _Session, config: PullObservationsConfig):
+    def __init__(self, integration_id: str, session: _Session, config: PullObservationsConfig, deadline: float,
+                 send_by: float):
         self.integration_id = integration_id
         self.session = session
         self.config = config
+        # After this, no further Druid call is made; the rest waits for the next run.
+        self.deadline = deadline
+        # After this, no further batch is sent to Gundi; the fixes not sent are read again next run.
+        self.send_by = send_by
+        self.shared_marks: set = set()  # device names (marks) more than one device has
         self.sent = 0
-        self.skipped: Dict[str, str] = {}  # device mark -> why it was skipped
+        self.rejected = 0  # observations Gundi rejected that were skipped
+        self.held = 0  # observations in batches Gundi rejected whole, held to send again
+        self.last_held_error: Optional[Exception] = None
+        self.split_requests_left = GUNDI_SPLIT_REQUESTS_PER_RUN
+        self.skipped: Dict[str, str] = {}  # Druid id -> why it was skipped
+        self.cut_short: set = set()  # Druid ids of devices with fixes left to read on later runs
+        self.timed_out: set = set()  # those of them cut off by the run's time, pulled first next run
+
+    def _time_is_up(self) -> bool:
+        return _clock() >= self.deadline
+
+    def _cut_for_time(self, device: Device):
+        self.cut_short.add(device.id)
+        self.timed_out.add(device.id)
 
     async def _warn(self, title: str, **data):
         logger.warning("%s (integration %s)", title, self.integration_id)
-        await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
-                                  title=title, level=LogLevel.WARNING, data=data or None)
+        try:
+            await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
+                                      title=title, level=LogLevel.WARNING, data=data or None)
+        except Exception:
+            # The warning is in the log above; failing to publish it must not fail the device or the run.
+            logger.exception("Could not publish a warning to the activity log (integration %s)", self.integration_id)
 
-    async def _send(self, observations: List[dict]):
-        for batch in generate_batches(observations, OBSERVATIONS_BATCH_SIZE):
-            await send_observations_to_gundi(observations=batch, integration_id=self.integration_id)
+    async def _post(self, observations: List[dict]) -> Tuple[List[List[dict]], Optional[Exception]]:
+        """Post observations to Gundi in requests of OBSERVATIONS_BATCH_SIZE at most.
+
+        Returns the requests Gundi rejected, each as small as splitting got it (see
+        GUNDI_REJECTED_DATA_STATUSES), and its last error. Raises _SendTimeUp if splitting reached send-by.
+        """
+        rejected: List[List[dict]] = []
+        error: Optional[Exception] = None
+        for start in range(0, len(observations), OBSERVATIONS_BATCH_SIZE):
+            chunk_rejected, chunk_error = await self._post_chunk(observations[start:start + OBSERVATIONS_BATCH_SIZE])
+            rejected += chunk_rejected
+            error = chunk_error or error
+        return rejected, error
+
+    async def _post_chunk(self, chunk: List[dict]) -> Tuple[List[List[dict]], Optional[Exception]]:
+        try:
+            await send_observations_to_gundi(observations=chunk, integration_id=self.integration_id)
+        except Exception as e:
+            status = source_status_code(e)
+            if status not in GUNDI_REJECTED_DATA_STATUSES:
+                raise
+            if len(chunk) > 1 and self.split_requests_left >= 2:
+                if _clock() >= self.send_by:
+                    raise _SendTimeUp() from e
+                self.split_requests_left -= 2
+                half = len(chunk) // 2
+                first, first_error = await self._post_chunk(chunk[:half])
+                second, second_error = await self._post_chunk(chunk[half:])
+                return first + second, second_error or first_error
+            return [chunk], e
+        self.sent += len(chunk)
+        return [], None
 
     async def _status(self, device: Device) -> dict:
         try:
             detail = await self.session.call(client.get_device_detail, device.id)
         except DruidForbidden:
             detail = {}  # as v1: the fixes are still sent, without the device's status values
+        except DruidError as e:
+            if _is_systemic(e):
+                raise
+            # The fixes don't depend on it: they are sent without the status values, as on a 403.
+            await self._warn(f"Sending device {device.mark}'s fixes without its status this run: {e}",
+                             device=device.mark, error=str(e))
+            detail = {}
         status_device, status_env = detail.get("status_device"), detail.get("status_env")
         return {
             "device": client.strip_placeholders(status_device if isinstance(status_device, dict) else {}),
@@ -286,119 +494,313 @@ class _ObservationsPuller:
         }
 
     async def _send_fixes(self, device: Device, kind: FixKind, fixes: List[dict], status: dict,
-                          after: Optional[datetime]) -> tuple:
-        """Send the fixes newer than `after`; return how many were sent and the newest timestamp read."""
-        observations, newest = [], None
-        readable = [(client.parse_timestamp(fix.get("timestamp")), fix) for fix in fixes]
-        # Oldest first, whichever order Druid sent them in (newest first for a device's first run).
-        for recorded_at, fix in sorted((pair for pair in readable if pair[0]), key=lambda pair: pair[0]):
-            if after is not None and recorded_at <= after:
-                continue
-            if newest is None or recorded_at > newest[0]:
-                newest = (recorded_at, fix["timestamp"])
-            observation = _observation(device, kind, fix, status, recorded_at)
-            if observation:
-                observations.append(observation)
-        await self._send(observations)
-        return len(observations), newest
+                          state: dict, cursors: dict) -> Tuple[_Read, str]:
+        """Send the fixes not read before, saving the cursor after each batch Gundi accepts.
 
-    async def _pull_kind(self, device: Device, kind: FixKind, status: dict, cursors: dict) -> int:
-        cursor = cursors.get(kind.name)
-        if not cursor:
+        Read before: older than the cursor, or at its exact timestamp and already among the fixes read
+        there. Fixes at the cursor's timestamp aren't simply dropped, as a page can end partway through
+        several fixes that share it.
+
+        Returns where the cursor got to (cursor None if nothing was new), and SENT, OUT_OF_TIME if the send
+        stopped for time with fixes left to send, or HELD if Gundi rejected a whole batch (see
+        GUNDI_REJECTED_DATA_STATUSES): nothing is saved past it.
+        """
+        after = client.parse_timestamp(state.get("cursor"))
+        seen = set(state.get("at_cursor") or [])
+        # Cursors moved from the first version: it took every fix at its cursor as read.
+        all_read_at_cursor = bool(state.get("all_read_at_cursor"))
+        new, taken = [], set()
+        for fix in fixes:
+            recorded_at = client.parse_timestamp(fix.get("timestamp"))
+            if recorded_at is None or (after is not None and recorded_at < after):
+                continue
+            fingerprint = _fingerprint(fix)
+            if (after is not None and recorded_at == after and (all_read_at_cursor or fingerprint in seen)) \
+                    or (recorded_at, fingerprint) in taken:  # read before, or twice on this page
+                continue
+            taken.add((recorded_at, fingerprint))
+            new.append((recorded_at, fingerprint, fix))
+        # Oldest first, whichever order Druid sent them in (newest first for a device's first run).
+        new.sort(key=lambda item: item[0])
+        read = _Read(cursor=None, at_cursor=[])
+        cursor_at, at_cursor = after, set(seen)
+        for batch in _batches(new):
+            if _clock() >= self.send_by:
+                return read, OUT_OF_TIME
+            observations = [observation for observation in (
+                _observation(device, kind, fix, status, recorded_at) for recorded_at, _, fix in batch) if observation]
+            try:
+                rejected, error = await self._post(observations)
+            except _SendTimeUp:
+                return read, OUT_OF_TIME
+            for recorded_at, fingerprint, _ in batch:
+                if recorded_at != cursor_at:
+                    cursor_at, at_cursor = recorded_at, set()
+                at_cursor.add(fingerprint)
+            past = _Read(cursor=batch[-1][2]["timestamp"], at_cursor=sorted(at_cursor))
+            if rejected and not await self._skip_rejected(device, kind, cursors, observations, rejected, error):
+                return read, HELD
+            read = past
+            await self._save(device, cursors, kind, read)
+        return read, SENT
+
+    async def _skip_rejected(self, device: Device, kind: FixKind, cursors: dict, observations: List[dict],
+                             rejected_requests: List[List[dict]], error: Exception) -> bool:
+        """Whether to skip the observations of a batch Gundi rejected, or hold the batch (False).
+
+        See GUNDI_REJECTED_DATA_STATUSES.
+        """
+        rejected = [observation for request in rejected_requests for observation in request]
+        # Bad data only if Gundi took the rest of the batch and refused each of these on its own.
+        bad_data = len(rejected) < len(observations) and all(len(request) == 1 for request in rejected_requests)
+        first, last = rejected[0]["recorded_at"], rejected[-1]["recorded_at"]
+        data = dict(device=device.mark, kind=kind.label, error=str(error), first=first, last=last)
+        state = cursors.get(kind.name) or {}
+        held_since = state.get("held_since")
+        valid_since = isinstance(held_since, (int, float)) and not isinstance(held_since, bool)
+        held_for = time.time() - held_since if valid_since else 0.0
+        if bad_data or held_for >= SKIP_HELD_BATCH_AFTER_SECONDS:
+            why = "the rest of its batch was accepted" if bad_data else f"rejected for {held_for / 3600:.0f} h"
+            self.rejected += len(rejected)
+            await self._warn(f"Gundi rejected {len(rejected)} {kind.label} observations of device {device.mark} "
+                             f"({first} to {last}); skipped, as {why}: {error}", **data)
+            return True
+        self.held += len(rejected)
+        self.last_held_error = error
+        if not valid_since:
+            cursors[kind.name] = {**state, "held_since": time.time()}
+            await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors,
+                                          source_id=_device_state_id(device))
+        await self._warn(f"Gundi rejected {len(rejected)} of {len(observations)} new {kind.label} observations of "
+                         f"device {device.mark} ({first} to {last}); the batch is sent again next run, and skipped "
+                         f"if still rejected after {SKIP_HELD_BATCH_AFTER_SECONDS // 3600} h: {error}", **data)
+        return False
+
+    async def _save(self, device: Device, cursors: dict, kind: FixKind, read: _Read):
+        # Only after Gundi has accepted the fixes, so a failure re-reads them rather than losing them.
+        cursors[kind.name] = {"cursor": read.cursor, "at_cursor": read.at_cursor}
+        await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors,
+                                      source_id=_device_state_id(device))
+
+    async def _pull_kind(self, device: Device, kind: FixKind, status: dict, cursors: dict):
+        state = cursors.get(kind.name) or {}
+        if not state.get("cursor"):
             fixes = await self.session.call(client.get_latest_fixes, kind, device.id,
                                             limit=self.config.latest_fixes_for_new_devices)
-            sent, newest = await self._send_fixes(device, kind, fixes, status, after=None)
-            if newest:
-                await self._save_cursor(device, cursors, kind, newest[1])
-            return sent
-        sent, after = 0, client.parse_timestamp(cursor)
+            _, outcome = await self._send_fixes(device, kind, fixes, status, {}, cursors)
+            if outcome == OUT_OF_TIME:
+                self._cut_for_time(device)
+            elif outcome == HELD:
+                self.cut_short.add(device.id)
+            return
         for _ in range(MAX_FIX_PAGES):
-            page = await self.session.call(client.get_fixes_since, kind, device.id, cursor,
+            if self._time_is_up():
+                # The next run carries on from the saved cursor.
+                self._cut_for_time(device)
+                return
+            asked_from = client.parse_timestamp(state["cursor"])
+            if asked_from is None:
+                await self._stuck(device, kind, state["cursor"], "the saved cursor is not a time")
+                return
+            page = await self.session.call(client.get_fixes_since, kind, device.id, state["cursor"],
                                            limit=client.PAGE_SIZE)
-            page_sent, newest = await self._send_fixes(device, kind, page.fixes, status, after=after)
-            sent += page_sent
-            if newest is None:
-                return sent  # nothing newer than the cursor: Druid has no more
-            # Saved once Gundi has accepted the page, so a failure re-reads it rather than losing it.
-            cursor, after = newest[1], newest[0]
-            await self._save_cursor(device, cursors, kind, cursor)
+            read, outcome = await self._send_fixes(device, kind, page.fixes, status, state, cursors)
+            if outcome != SENT:
+                self._cut_for_time(device) if outcome == OUT_OF_TIME else self.cut_short.add(device.id)
+                return
+            if read.cursor is not None:
+                state = {"cursor": read.cursor, "at_cursor": read.at_cursor}
             if len(page.fixes) < client.PAGE_SIZE:
-                return sent
-        return sent
+                return  # a short page is the last one
+            # A full page that gets no further than the cursor's timestamp would come back the same on
+            # every later call, and the fixes after it would never be read.
+            newest = client.parse_timestamp(page.cursor)
+            if newest is None or newest < asked_from:
+                await self._stuck(device, kind, state["cursor"],
+                                  "Ecotopia returned a full page of fixes none newer than it")
+                return
+            if newest == asked_from:
+                if not await self._skip_past_cursor(device, cursors, kind, state):
+                    return
+                state = cursors[kind.name]
+        self.cut_short.add(device.id)  # MAX_FIX_PAGES read and still a full page: more next run
 
-    async def _save_cursor(self, device: Device, cursors: dict, kind: FixKind, cursor: str):
-        cursors[kind.name] = cursor
-        await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors,
-                                      source_id=device.mark)
+    async def _stuck(self, device: Device, kind: FixKind, cursor: str, why: str):
+        self.cut_short.add(device.id)
+        await self._warn(f"Can't read device {device.mark}'s {kind.label} fixes after {cursor}: {why}",
+                         device=device.mark, kind=kind.label, cursor=cursor)
+
+    async def _skip_past_cursor(self, device: Device, cursors: dict, kind: FixKind, state: dict) -> bool:
+        """Move the cursor just past its timestamp; False, with the device left for later runs, if it can't be.
+
+        Reached when Druid returned a full page of fixes at the cursor's own timestamp: it includes the
+        fix at the cursor, so the cursor one step later still returns every fix after that timestamp.
+        Fixes at that timestamp beyond the page Druid returned can't be paged to, as Druid pages by time.
+        """
+        cursor = state["cursor"]
+        after = _just_after(cursor)
+        if after is None:
+            await self._stuck(device, kind, cursor, "Ecotopia returned a full page of fixes all at that time, "
+                                                    "and the time can't be stepped past")
+            return False
+        await self._save(device, cursors, kind, _Read(cursor=after, at_cursor=[]))
+        await self._warn(f"Device {device.mark} has {client.PAGE_SIZE} or more {kind.label} fixes at {cursor}; "
+                         f"those past the first {client.PAGE_SIZE} Ecotopia returned were skipped",
+                         device=device.mark, kind=kind.label, cursor=cursor)
+        return True
+
+    async def _cursors_saved_by_name(self, device: Device) -> dict:
+        """Cursors the first version of this action saved under the device's name, moved to its own key.
+
+        That version kept {"GPS": "<Druid timestamp>", "ARGOS": ...} under source_id=<mark>.
+        Not taken for a name several devices have: they shared that one cursor, so it may be past
+        fixes of either that were never read; those devices start as new ones.
+        """
+        old = await state_manager.get_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                            source_id=device.mark)
+        if not old:
+            return {}
+        cursors = {}
+        for kind in FixKind:
+            stamp = old.get(kind.name)
+            if device.mark not in self.shared_marks and stamp is not None and not isinstance(stamp, bool) \
+                    and client.parse_timestamp(stamp) is not None:
+                # Kept as Druid wrote it; that version took every fix at its cursor as read.
+                cursors[kind.name] = {"cursor": stamp, "at_cursor": [], "all_read_at_cursor": True}
+        if cursors:
+            await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors,
+                                          source_id=_device_state_id(device))
+        # Taken or not (a shared name, no readable cursor), it isn't read again.
+        await state_manager.delete_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=device.mark)
+        return cursors
 
     async def pull_device(self, device: Device):
         try:
+            if self._time_is_up():
+                self._cut_for_time(device)
+                return
             status = await self._status(device)
             cursors = await state_manager.get_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
-                                                    source_id=device.mark)
+                                                    source_id=_device_state_id(device))
+            if not cursors:
+                cursors = await self._cursors_saved_by_name(device)
+            failures = []
             for kind in FixKind:
+                if self._time_is_up():
+                    self._cut_for_time(device)
+                    return
                 try:
-                    self.sent += await self._pull_kind(device, kind, status, cursors)
+                    await self._pull_kind(device, kind, status, cursors)
                 except DruidForbidden:
                     await self._warn(f"Skipped the {kind.label} fixes of device {device.mark}: the Ecotopia "
                                      "account may not read them (HTTP 403)",
                                      device=device.mark, kind=kind.label)
+                except DruidError as e:
+                    if _is_systemic(e):
+                        raise
+                    # One kind's failure doesn't hold back the other's fixes.
+                    failures.append(str(e))
+                    await self._warn(f"Skipped the {kind.label} fixes of device {device.mark} this run: {e}",
+                                     device=device.mark, kind=kind.label, error=str(e))
+            if len(failures) == len(FixKind):
+                self.skipped[device.id] = failures[0]
+        except _OutOfTime:
+            self._cut_for_time(device)  # the next run carries on from the saved cursors
         except DruidError as e:
             if _is_systemic(e):
                 raise
-            self.skipped[device.mark] = str(e)
+            self.skipped[device.id] = str(e)
             await self._warn(f"Skipped device {device.mark} this run: {e}", device=device.mark, error=str(e))
 
-    async def run(self, devices: List[Device], deadline: float) -> dict:
+    async def _save_resume_point(self, devices: List[Device], finished: set):
+        """Record the first device not finished, so the next run starts with it; kept even when the run fails.
+
+        Not the first not started: a device cut off partway by the run's time or a failure is pulled
+        first next run. One left partly read for another reason (stuck, a held batch, more fixes than one
+        run reads) counts as finished: it could be so on every run, and would then always be first while
+        the devices the run never reaches went without updates.
+        """
+        resume = next((device.id for device in devices if device.id not in finished), None)
+        try:
+            await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, {"device": resume},
+                                          source_id=RESUME_SOURCE_ID)
+        except Exception:
+            logger.exception("Could not save where integration %s's pull stopped; the next run starts from the top.",
+                             self.integration_id)
+
+    async def run(self, devices: List[Device]) -> dict:
         queue = list(devices)
-        not_started: List[Device] = []
+        started: set = set()
+        finished: set = set()
 
         async def worker():
-            while queue:
-                if _clock() >= deadline:
-                    not_started.extend(queue)
-                    queue.clear()
-                    return
-                await self.pull_device(queue.pop(0))
+            while queue and not self._time_is_up():
+                device = queue.pop(0)
+                started.add(device.id)
+                await self.pull_device(device)
+                if device.id not in self.timed_out:
+                    finished.add(device.id)
 
-        tasks = [asyncio.ensure_future(worker()) for _ in range(min(DEVICE_CONCURRENCY, len(devices)) or 1)]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            if task.exception():
-                raise task.exception()
+        try:
+            tasks = [asyncio.ensure_future(worker()) for _ in range(min(DEVICE_CONCURRENCY, len(devices)) or 1)]
+            try:
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            except asyncio.CancelledError:
+                for task in tasks:
+                    task.cancel()
+                # Let them unwind before the resume point is saved and the lock released.
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            # Every failed worker's error is read, so asyncio doesn't report the others as never retrieved.
+            errors = [task.exception() for task in done if not task.cancelled() and task.exception()]
+            if errors:
+                raise errors[0]
+        finally:
+            await self._save_resume_point(devices, finished)
 
-        order = {device.mark: i for i, device in enumerate(devices)}
-        not_started.sort(key=lambda device: order[device.mark])
-        resume = not_started[0].mark if not_started else None
-        await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, {"device": resume},
-                                      source_id=RESUME_SOURCE_ID)
-        if not_started:
-            await self._warn(f"Ran out of time with {len(not_started)} devices left; the next run starts with them.",
-                             devices_left=len(not_started))
-        if devices and len(self.skipped) == len(devices):
+        not_started = len(devices) - len(started)
+        if not_started or self.cut_short:
+            await self._warn(f"{not_started} devices not started and {len(self.cut_short)} with fixes left to "
+                             "read; the next runs carry on with them.",
+                             devices_left=not_started, devices_partly_read=len(self.cut_short))
+        if self.held and not self.sent:
+            # Gundi took nothing this run: the fault may be Gundi's or the integration's, so it fails visibly.
+            raise self.last_held_error
+        if started and len(self.skipped) == len(started):
             raise IntegrationBadResponseError(
-                f"Every device failed this run ({len(devices)}). First error: {next(iter(self.skipped.values()))}")
+                f"Every device this run reached failed ({len(started)} of {len(devices)}). First error: "
+                f"{next(iter(self.skipped.values()))}")
         return {"devices": len(devices), "observations_sent": self.sent,
-                "devices_skipped": len(self.skipped), "devices_left_for_next_run": len(not_started)}
+                "observations_rejected": self.rejected, "observations_held": self.held,
+                "devices_skipped": len(self.skipped), "devices_left_for_next_run": not_started,
+                "devices_partly_read": len(self.cut_short)}
 
 
 def _in_resume_order(devices: List[Device], resume: Optional[str]) -> List[Device]:
-    """The devices, starting with the one an earlier run ran out of time before."""
-    marks = [device.mark for device in devices]
-    if resume not in marks:
+    """The devices, starting with the one an earlier run didn't start."""
+    ids = [device.id for device in devices]
+    if resume not in ids:
         return list(devices)
-    start = marks.index(resume)
+    start = ids.index(resume)
     return devices[start:] + devices[:start]
 
 
+def _shared_names(devices: List[Device]) -> Dict[str, List[str]]:
+    """Device names (marks) used by more than one device, with those devices' Druid ids."""
+    by_mark: Dict[str, List[str]] = {}
+    for device in devices:
+        by_mark.setdefault(device.mark, []).append(device.id)
+    return {mark: ids for mark, ids in by_mark.items() if len(ids) > 1}
+
+
 async def _pull_observations(integration_id: str, credentials: Credentials, config: PullObservationsConfig,
-                             deadline: float) -> dict:
+                             deadline: float, send_by: float) -> dict:
     session = _Session(integration_id, credentials)
-    puller = _ObservationsPuller(integration_id, session, config)
+    puller = _ObservationsPuller(integration_id, session, config, deadline, send_by)
     try:
         try:
             devices = await session.call(client.get_devices)
@@ -413,9 +815,17 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         if devices.unreadable:
             await puller._warn(f"Skipped {devices.unreadable} device records without an id.",
                                unreadable=devices.unreadable)
+        shared = _shared_names(list(devices))
+        puller.shared_marks = set(shared)
+        for mark, ids in shared.items():
+            # Pulled separately, but their observations share one source, so one EarthRanger subject.
+            await puller._warn(f"{len(ids)} devices share the name {mark}: their positions go to one "
+                               "EarthRanger subject.", device=mark, druid_ids=ids)
         resume = (await state_manager.get_state(integration_id, PULL_OBSERVATIONS_ACTION_ID,
                                                 source_id=RESUME_SOURCE_ID)).get("device")
-        return await puller.run(_in_resume_order(list(devices), resume), deadline)
+        # From here, not for the device list: past the deadline, a device's call ends rather than the run.
+        session.deadline = deadline
+        return await puller.run(_in_resume_order(list(devices), resume))
     except DruidError as e:
         raise _as_integration_error(e) from e
 
@@ -434,8 +844,8 @@ async def action_pull_observations(integration: Integration, action_config: Pull
         logger.info("A previous pull for integration %s is still running; skipping this run.", integration_id)
         return {"skipped": "A previous pull for this integration is still running."}
     try:
-        deadline = locked_at + settings.MAX_ACTION_EXECUTION_TIME - STOP_STARTING_DEVICES_BEFORE_LIMIT_SECONDS
-        return await _pull_observations(integration_id, credentials, action_config, deadline)
+        deadline, send_by = _deadlines(locked_at)
+        return await _pull_observations(integration_id, credentials, action_config, deadline, send_by)
     finally:
         try:
             # Only release the lock while it can't expire before the delete is done; past that, a
