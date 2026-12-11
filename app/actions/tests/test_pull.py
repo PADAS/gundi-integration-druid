@@ -226,6 +226,7 @@ async def test_first_run_sends_a_fix_as_v1_shaped_it(druid, state, sent, warning
         "source": "2210534",
         "source_name": "2210534",
         "type": "tracking-device",
+        "subject_type": "birds",
         "recorded_at": "2026-12-01T10:00:00+00:00",
         "location": {"lat": -1.2921, "lon": 36.8219},
         "additional": {

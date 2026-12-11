@@ -314,6 +314,10 @@ class _Session:
             raise DruidAuthError(status_code=e.status_code, reason="a new session token was refused too") from e
 
 
+# Every device on an Ecotopia account tracks a bird; EarthRanger creates the subjects with this type.
+SUBJECT_TYPE = "birds"
+
+
 def _coordinate(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -330,6 +334,7 @@ def _observation(device: Device, kind: FixKind, fix: Dict[str, Any], status: Dic
         "source": device.mark,
         "source_name": device.mark,
         "type": "tracking-device",
+        "subject_type": SUBJECT_TYPE,
         "recorded_at": recorded_at.isoformat(),
         "location": {"lat": lat, "lon": lon},
         # Built in v1's order, later keys overwriting earlier ones: a status value with the same
