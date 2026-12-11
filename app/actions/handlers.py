@@ -893,7 +893,7 @@ class _ObservationsPuller:
     async def _mark_reported(self, kind: FixKind, devices: List[Device]):
         """Mark devices reported for REPORT_FORBIDDEN_FIXES_EVERY_SECONDS; any not marked are reported next run."""
         try:
-            await asyncio.wait_for(asyncio.gather(
+            results = await asyncio.wait_for(asyncio.gather(
                 *(state_manager.set_if_absent(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
                                               ttl_seconds=REPORT_FORBIDDEN_FIXES_EVERY_SECONDS,
                                               source_id=_reported_source_id(kind, device)) for device in devices),
@@ -901,6 +901,12 @@ class _ObservationsPuller:
         except asyncio.TimeoutError:
             logger.warning("Timed out marking the refused %s fixes reported (integration %s); they are reported "
                            "again next run.", kind.label, self.integration_id)
+            return
+        for device, result in zip(devices, results):
+            if isinstance(result, Exception):
+                logger.error("Could not mark device %s's refused %s fixes reported (integration %s); they are "
+                             "reported again next run.", device.mark, kind.label, self.integration_id,
+                             exc_info=result)
 
     async def _save_resume_point(self, devices: List[Device], finished: set):
         """Record the first device not finished, so the next run starts with it; kept even when the run fails.

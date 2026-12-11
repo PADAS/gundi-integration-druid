@@ -551,7 +551,7 @@ REFUSED_A1 = "ARGOS fixes of 1 of 1 device are not pulled: the Ecotopia account 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["get_state", "set_if_absent"])
 async def test_forbidden_fixes_are_reported_when_redis_fails(druid, state, sent, warnings, integration, mocker,
-                                                             method):
+                                                             caplog, method):
     druid.add_device("a1")
     druid.fail("/api/v2/argos_location/device/a1/", 403)
     failing_state(state, mocker, method, ConnectionError("Redis is down"))
@@ -560,6 +560,8 @@ async def test_forbidden_fixes_are_reported_when_redis_fails(druid, state, sent,
     await pull(integration)
 
     assert warning_titles(warnings) == [REFUSED_A1] * 2  # reported twice rather than not at all
+    # The Redis failure is logged, so the repeated warnings can be traced to it.
+    assert "Redis is down" in caplog.text
 
 
 @pytest.mark.asyncio
