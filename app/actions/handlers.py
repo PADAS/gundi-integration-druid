@@ -63,6 +63,14 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 #   RESUME_SOURCE_ID     {"device": <Druid id>}: the first device a run didn't start, for the next run to start with
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 RESUME_SOURCE_ID = "__pull_observations_resume__"
+# "<prefix>:<kind>:<Druid id>", set for REPORT_FORBIDDEN_FIXES_EVERY_SECONDS when a device's refused fixes
+# of that kind are reported: an account that may not read a kind gets a 403 for every device on every run.
+FORBIDDEN_REPORTED_SOURCE_ID = "__forbidden_fixes_reported__"
+REPORT_FORBIDDEN_FIXES_EVERY_SECONDS = 24 * 3600
+# The skipped fixes are reported at the end of a run, which may be close to its limit by then: the report
+# gets this long in all, and Redis this long for each check of those keys.
+REPORT_TIMEOUT_SECONDS = 20
+REPORT_STATE_TIMEOUT_SECONDS = 5
 # Druid session tokens, kept between runs as v1 did (v1 kept them 48 hours in Redis).
 TOKEN_ACTION_ID = "druid_session"
 # A kept token older than this is not used. The template's state manager can't give it a TTL, so the
@@ -412,6 +420,10 @@ def _device_state_id(device: Device) -> str:
     return f"device:{device.id}"
 
 
+def _reported_source_id(kind: FixKind, device: Device) -> str:
+    return f"{FORBIDDEN_REPORTED_SOURCE_ID}:{kind.name}:{device.id}"
+
+
 def _request_from(state: dict) -> str:
     """Where to ask Druid for fixes from, given a saved cursor.
 
@@ -436,6 +448,68 @@ class _Read(NamedTuple):
 SENT, OUT_OF_TIME, HELD = "sent", "out of time", "held"
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'s' * (count != 1)}"
+
+
+def _device_label(device: Device, shared_marks: set) -> str:
+    """A device's name, with its Druid id when other devices have the same name."""
+    return f"{device.mark} (Druid id {device.id})" if device.mark in shared_marks else device.mark
+
+
+def _forbidden_fixes_report(kind: FixKind, reported: List[Device], refused: int, devices: int,
+                            shared_marks: set) -> Tuple[str, dict]:
+    """The title and details of the warning for the devices whose fixes of a kind the account may not read.
+
+    `reported` are the devices due a report (see REPORT_FORBIDDEN_FIXES_EVERY_SECONDS), `refused` how many
+    the run found refused in all, and `devices` how many the account has.
+    """
+    count = len(reported)
+    title = (f"{kind.label} fixes of {count} of {_plural(devices, 'device')} are not pulled: the Ecotopia "
+             "account may not read them (HTTP 403)")
+    if count != refused:
+        title += f"; {refused} are refused this run, the others reported in the last " \
+                 f"{REPORT_FORBIDDEN_FIXES_EVERY_SECONDS // 3600} h"
+    data = {
+        "fix_kind": kind.label,
+        "status_code": 403,
+        "devices_reported": count,
+        "devices_refused_this_run": refused,
+        "devices_on_account": devices,
+        "devices": sorted(_device_label(device, shared_marks) for device in reported),
+        "action": f"Give the Ecotopia account access to these devices' {kind.label} fixes, "
+                  f"or ignore this if {kind.label} isn't used.",
+        "reported": f"once every {REPORT_FORBIDDEN_FIXES_EVERY_SECONDS // 3600} h per device, and on the run "
+                    "that first finds it refused",
+    }
+    return title, data
+
+
+def _failed_fixes_report(failed: Dict[Tuple[FixKind, str, Optional[int]], List[Device]],
+                         shared_marks: set) -> Tuple[str, dict]:
+    """The title and details of the one warning for a run's fixes that failed on other Ecotopia errors.
+
+    Grouped by fix kind and error: Druid's error messages name the kind and status, not the device. The
+    status code is None when Ecotopia gave none (it couldn't be reached, or its answer couldn't be read).
+    """
+    groups = sorted(failed.items(), key=lambda item: (list(FixKind).index(item[0][0]), item[0][1]))
+    per_kind: Dict[FixKind, set] = {}
+    for (kind, _, _), group in groups:
+        per_kind.setdefault(kind, set()).update(device.id for device in group)
+    title = ("Could not read the " + " and the ".join(f"{kind.label} fixes of {_plural(len(ids), 'device')}"
+                                                     for kind, ids in per_kind.items())
+             + " this run; they are read again next run")
+    if len(groups) == 1:
+        title += f": {groups[0][0][1]}"
+    data = {
+        "devices": len(set().union(*per_kind.values())),
+        "errors": [{"fix_kind": kind.label, "status_code": status_code, "error": error,
+                    "devices": sorted(_device_label(device, shared_marks) for device in group)}
+                   for (kind, error, status_code), group in groups],
+    }
+    return title, data
+
+
 class _ObservationsPuller:
     def __init__(self, integration_id: str, session: _Session, config: PullObservationsConfig, deadline: float,
                  send_by: float):
@@ -453,6 +527,10 @@ class _ObservationsPuller:
         self.last_held_error: Optional[Exception] = None
         self.split_requests_left = GUNDI_SPLIT_REQUESTS_PER_RUN
         self.skipped: Dict[str, str] = {}  # Druid id -> why it was skipped
+        # Fixes of one kind of a device that were skipped, reported at the end of the run in a few
+        # warnings rather than one each (see _report_skipped_fixes).
+        self.forbidden_fixes: Dict[FixKind, Dict[str, Device]] = {}  # kind -> Druid id -> device
+        self.failed_fixes: Dict[Tuple[FixKind, str, Optional[int]], List[Device]] = {}  # (kind, error, status)
         self.cut_short: set = set()  # Druid ids of devices with fixes left to read on later runs
         self.timed_out: set = set()  # those of them cut off by the run's time, pulled first next run
 
@@ -463,7 +541,8 @@ class _ObservationsPuller:
         self.cut_short.add(device.id)
         self.timed_out.add(device.id)
 
-    async def _warn(self, title: str, **data):
+    async def _warn(self, title: str, **data) -> bool:
+        """Log a warning and publish it to the activity log; whether it was published."""
         logger.warning("%s (integration %s)", title, self.integration_id)
         try:
             await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
@@ -471,6 +550,8 @@ class _ObservationsPuller:
         except Exception:
             # The warning is in the log above; failing to publish it must not fail the device or the run.
             logger.exception("Could not publish a warning to the activity log (integration %s)", self.integration_id)
+            return False
+        return True
 
     async def _post(self, observations: List[dict]) -> Tuple[List[List[dict]], Optional[Exception]]:
         """Post observations to Gundi in requests of OBSERVATIONS_BATCH_SIZE at most.
@@ -745,16 +826,17 @@ class _ObservationsPuller:
                 try:
                     await self._pull_kind(device, kind, status, cursors)
                 except DruidForbidden:
-                    await self._warn(f"Skipped the {kind.label} fixes of device {device.mark}: the Ecotopia "
-                                     "account may not read them (HTTP 403)",
-                                     device=device.mark, kind=kind.label)
+                    logger.info("Skipped the %s fixes of device %s: the Ecotopia account may not read them "
+                                "(HTTP 403) (integration %s)", kind.label, device.mark, self.integration_id)
+                    self.forbidden_fixes.setdefault(kind, {})[device.id] = device
                 except DruidError as e:
                     if _is_systemic(e):
                         raise
                     # One kind's failure doesn't hold back the other's fixes.
                     failures.append(str(e))
-                    await self._warn(f"Skipped the {kind.label} fixes of device {device.mark} this run: {e}",
-                                     device=device.mark, kind=kind.label, error=str(e))
+                    logger.warning("Skipped the %s fixes of device %s this run: %s (integration %s)",
+                                   kind.label, device.mark, e, self.integration_id)
+                    self.failed_fixes.setdefault((kind, str(e), getattr(e, "status_code", None)), []).append(device)
             if len(failures) == len(FixKind):
                 self.skipped[device.id] = failures[0]
         except _OutOfTime:
@@ -764,6 +846,61 @@ class _ObservationsPuller:
                 raise
             self.skipped[device.id] = str(e)
             await self._warn(f"Skipped device {device.mark} this run: {e}", device=device.mark, error=str(e))
+
+    async def _report_skipped_fixes(self, devices: int):
+        """One warning per fix kind the account may not read, and one for the fixes that failed otherwise.
+
+        A 403 stays until someone changes the account in Ecotopia, so each refused device is reported once
+        every REPORT_FORBIDDEN_FIXES_EVERY_SECONDS, and on the run that first finds it refused; the warning
+        lists the devices due. A device is marked reported only once its warning is published, so a warning
+        that fails or is cut off is published again next run. Other errors usually pass and their fixes are
+        read again next run, so they are reported on every run they happen in.
+        """
+        for kind in FixKind:
+            refused = list((self.forbidden_fixes.get(kind) or {}).values())
+            due = await self._not_reported(kind, refused)
+            if due:
+                title, data = _forbidden_fixes_report(kind, due, len(refused), devices, self.shared_marks)
+                if await self._warn(title, **data):
+                    await self._mark_reported(kind, due)
+        if self.failed_fixes:
+            title, data = _failed_fixes_report(self.failed_fixes, self.shared_marks)
+            await self._warn(title, **data)
+
+    async def _not_reported(self, kind: FixKind, refused: List[Device]) -> List[Device]:
+        """The refused devices not reported for this kind within REPORT_FORBIDDEN_FIXES_EVERY_SECONDS.
+
+        Should Redis fail or be slow, all of them: reported twice rather than not at all.
+        """
+        async def reported(device: Device) -> bool:
+            try:
+                return bool(await state_manager.get_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                                          source_id=_reported_source_id(kind, device)))
+            except Exception:
+                logger.exception("Could not check when device %s's refused %s fixes were last reported "
+                                 "(integration %s); reporting them.", device.mark, kind.label, self.integration_id)
+                return False
+
+        try:
+            flags = await asyncio.wait_for(asyncio.gather(*(reported(device) for device in refused)),
+                                           REPORT_STATE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out checking when the refused %s fixes were last reported (integration %s); "
+                           "reporting all of them.", kind.label, self.integration_id)
+            return refused
+        return [device for device, flag in zip(refused, flags) if not flag]
+
+    async def _mark_reported(self, kind: FixKind, devices: List[Device]):
+        """Mark devices reported for REPORT_FORBIDDEN_FIXES_EVERY_SECONDS; any not marked are reported next run."""
+        try:
+            await asyncio.wait_for(asyncio.gather(
+                *(state_manager.set_if_absent(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                              ttl_seconds=REPORT_FORBIDDEN_FIXES_EVERY_SECONDS,
+                                              source_id=_reported_source_id(kind, device)) for device in devices),
+                return_exceptions=True), REPORT_STATE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out marking the refused %s fixes reported (integration %s); they are reported "
+                           "again next run.", kind.label, self.integration_id)
 
     async def _save_resume_point(self, devices: List[Device], finished: set):
         """Record the first device not finished, so the next run starts with it; kept even when the run fails.
@@ -810,6 +947,12 @@ class _ObservationsPuller:
                 await asyncio.gather(*pending, return_exceptions=True)
             # Every failed worker's error is read, so asyncio doesn't report the others as never retrieved.
             errors = [task.exception() for task in done if not task.cancelled() and task.exception()]
+            # Reported even when the run then fails, as those fixes were skipped all the same.
+            try:
+                await asyncio.wait_for(self._report_skipped_fixes(len(devices)), REPORT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("Ran out of time reporting the skipped fixes (integration %s); the 403s are "
+                               "reported on a later run.", self.integration_id)
             if errors:
                 raise errors[0]
         finally:
