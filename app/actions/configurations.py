@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic import Field, SecretStr, validator
 
 from app.services.utils import GlobalUISchemaOptions
@@ -52,6 +54,22 @@ class PullObservationsConfig(PullActionConfiguration):
         ),
     )
 
-    ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
-        order=["run_on_schedule", "latest_fixes_for_new_devices"],
+    subject_type: Optional[str] = Field(
+        None,
+        title="Subject type",
+        description=(
+            "The EarthRanger subject type given to birds and animals seen for the first time, for example "
+            "cape_vulture or elephant. Leave empty to keep EarthRanger's default. Birds and animals already "
+            "in EarthRanger keep their type."
+        ),
     )
+
+    ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
+        order=["run_on_schedule", "latest_fixes_for_new_devices", "subject_type"],
+    )
+
+    @validator("subject_type", pre=True)
+    def _blank_subject_type_is_none(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+        return value or None

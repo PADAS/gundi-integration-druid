@@ -321,12 +321,12 @@ def _coordinate(value: Any) -> Optional[float]:
 
 
 def _observation(device: Device, kind: FixKind, fix: Dict[str, Any], status: Dict[str, Any],
-                 recorded_at: datetime) -> Optional[dict]:
+                 recorded_at: datetime, subject_type: Optional[str] = None) -> Optional[dict]:
     """A fix as a Gundi observation, or None when its position is missing or impossible (as v1 skipped)."""
     lat, lon = _coordinate(fix.get("latitude")), _coordinate(fix.get("longitude"))
     if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
         return None
-    return {
+    observation = {
         "source": device.mark,
         "source_name": device.mark,
         "type": "tracking-device",
@@ -341,6 +341,9 @@ def _observation(device: Device, kind: FixKind, fix: Dict[str, Any], status: Dic
                        "survive": status["survive"],
                        "survive_time": status["survive_time"]},
     }
+    if subject_type:
+        observation["subject_type"] = subject_type
+    return observation
 
 
 def _fingerprint(fix: Dict[str, Any]) -> str:
@@ -558,7 +561,8 @@ class _ObservationsPuller:
             if _clock() >= self.send_by:
                 return read, OUT_OF_TIME
             observations = [observation for observation in (
-                _observation(device, kind, fix, status, recorded_at) for recorded_at, _, fix in batch) if observation]
+                _observation(device, kind, fix, status, recorded_at, self.config.subject_type)
+                for recorded_at, _, fix in batch) if observation]
             try:
                 rejected, error = await self._post(observations)
             except _SendTimeUp:

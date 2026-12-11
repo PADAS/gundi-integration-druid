@@ -250,6 +250,30 @@ async def test_first_run_sends_a_fix_as_v1_shaped_it(druid, state, sent, warning
     assert warning_titles(warnings) == []
 
 
+@pytest.mark.parametrize("configured, expected", [(None, None), ("", None), ("   ", None), (" cape_vulture ", "cape_vulture")])
+def test_pull_config_subject_type_is_empty_unless_set(configured, expected):
+    data = {} if configured is None else {"subject_type": configured}
+
+    assert PullObservationsConfig.parse_obj(data).subject_type == expected
+
+
+@pytest.mark.asyncio
+async def test_observations_carry_the_configured_subject_type(druid, state, sent, warnings, integration):
+    druid.add_device("a1")
+    druid.add_fix("gps", "a1", ts(0))
+    druid.add_fix("argos_location", "a1", ts(1))
+
+    await pull(integration, subject_type="cape_vulture")
+
+    assert [o["subject_type"] for o in observations(sent)] == ["cape_vulture", "cape_vulture"]
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Bird and wildlife locations, battery and temperature from Druid tags."
+
+
 @pytest.mark.asyncio
 async def test_status_values_overwrite_fix_values_of_the_same_name(druid, state, sent, warnings, integration):
     druid.add_device("a1", detail={"status_env": {"temperature": 30.0}})
