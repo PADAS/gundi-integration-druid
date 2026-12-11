@@ -226,6 +226,7 @@ async def test_first_run_sends_a_fix_as_v1_shaped_it(druid, state, sent, warning
         "source": "2210534",
         "source_name": "2210534",
         "type": "tracking-device",
+        "subject_type": "birds",
         "recorded_at": "2026-12-01T10:00:00+00:00",
         "location": {"lat": -1.2921, "lon": 36.8219},
         "additional": {
@@ -427,6 +428,16 @@ async def test_a_device_whose_detail_is_forbidden_still_sends_its_fixes(druid, s
     assert [additional[k] for k in ("battery_level", "temperature", "survive", "survive_time")] == [None] * 4
 
 
+def forbidden_key(integration, kind, device_id):
+    return (str(integration.id), "pull_observations", f"__forbidden_fixes_reported__:{kind}:{device_id}")
+
+
+def forget_reported(state):
+    """As if REPORT_FORBIDDEN_FIXES_EVERY_SECONDS had passed: the report keys expired."""
+    for key in [key for key in state.values if key[2].startswith("__forbidden_fixes_reported__:")]:
+        del state.values[key]
+
+
 @pytest.mark.asyncio
 async def test_forbidden_fixes_are_skipped_with_a_warning(druid, state, sent, warnings, integration):
     druid.add_device("a1")
@@ -439,8 +450,274 @@ async def test_forbidden_fixes_are_skipped_with_a_warning(druid, state, sent, wa
     await pull(integration)
 
     assert sorted(times(sent)) == [ts(1), ts(2)]
-    assert any("GPS fixes of device a1" in title and "403" in title for title in warning_titles(warnings))
+    assert warning_titles(warnings) == [
+        "GPS fixes of 1 of 2 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)"]
+    assert warnings.call_args.kwargs["data"] == {
+        "fix_kind": "GPS",
+        "status_code": 403,
+        "devices_reported": 1,
+        "devices_refused_this_run": 1,
+        "devices_checked_this_run": 2,
+        "devices_on_account": 2,
+        "devices": ["a1"],
+        "action": "Give the Ecotopia account access to these devices' GPS fixes, or ignore this if GPS isn't used.",
+        "reported": "once every 24 h per device, and on the run that first finds it refused",
+    }
+    assert warnings.call_args.kwargs["level"].name == "WARNING"
+    assert state.values[forbidden_key(integration, "GPS", "a1")] == {"ttl_seconds": 24 * 3600}
+
+
+@pytest.mark.asyncio
+async def test_forbidden_fixes_of_many_devices_are_reported_in_one_warning(druid, state, sent, warnings,
+                                                                          integration):
+    device_ids = [f"d{n:02}" for n in range(20)]
+    for device_id in device_ids:
+        druid.add_device(device_id)
+        druid.add_fix("gps", device_id, ts(0))
+        druid.fail(f"/api/v2/argos_location/device/{device_id}/", 403)
+
+    result = await pull(integration)
+
+    assert len(times(sent, kind="GPS")) == 20
+    assert result["devices_skipped"] == 0
+    assert warning_titles(warnings) == [
+        "ARGOS fixes of 20 of 20 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)"]
+    assert warnings.call_args.kwargs["data"]["devices"] == device_ids
+
+
+@pytest.mark.asyncio
+async def test_forbidden_fixes_are_reported_once_a_day_and_new_devices_at_once(druid, state, sent, warnings,
+                                                                               integration):
+    for device_id in ("a1", "b2"):
+        druid.add_device(device_id)
+        druid.fail(f"/api/v2/argos_location/device/{device_id}/", 403)
+
+    await pull(integration)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [
+        "ARGOS fixes of 2 of 2 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)"]
+
+    warnings.reset_mock()
+    druid.add_device("c3")
+    druid.fail("/api/v2/argos_location/device/c3/", 403)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [
+        "ARGOS fixes of 1 of 3 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403); "
+        "3 are refused this run, the others reported in the last 24 h"]
+    assert warnings.call_args.kwargs["data"]["devices"] == ["c3"]
+
+    warnings.reset_mock()
+    forget_reported(state)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [
+        "ARGOS fixes of 3 of 3 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)"]
+
+
+@pytest.mark.asyncio
+async def test_each_refused_fix_kind_has_its_own_warning(druid, state, sent, warnings, integration):
+    druid.add_device("a1")
+    druid.add_device("b2")
+    druid.fail("/api/v2/gps/device/a1/", 403)
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    druid.fail("/api/v2/argos_location/device/b2/", 403)
+
+    await pull(integration)
+
+    assert warning_titles(warnings) == [
+        "GPS fixes of 1 of 2 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)",
+        "ARGOS fixes of 2 of 2 devices checked are not pulled: the Ecotopia account may not read them (HTTP 403)"]
+
+
+def failing_state(state, mocker, method, error):
+    """Make a state method fail (raise `error`, or sleep a second if it is None) for the report keys only."""
+    original = getattr(state, method)
+
+    async def failing(*args, **kwargs):
+        if kwargs.get("source_id", "").startswith("__forbidden_fixes_reported__:"):
+            if error is None:
+                await asyncio.sleep(1)
+            else:
+                raise error
+        return await original(*args, **kwargs)
+
+    mocker.patch.object(state, method, side_effect=failing)
+
+
+REFUSED_A1 = "ARGOS fixes of 1 of 1 device checked are not pulled: the Ecotopia account may not read them (HTTP 403)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get_state", "set_if_absent"])
+async def test_forbidden_fixes_are_reported_when_redis_fails(druid, state, sent, warnings, integration, mocker,
+                                                             caplog, method):
+    druid.add_device("a1")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    failing_state(state, mocker, method, ConnectionError("Redis is down"))
+
+    await pull(integration)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [REFUSED_A1] * 2  # reported twice rather than not at all
+    # The Redis failure is logged, so the repeated warnings can be traced to it.
+    assert "Redis is down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_forbidden_fixes_are_reported_when_the_report_check_is_slow(druid, state, sent, warnings, integration,
+                                                                          mocker):
+    druid.add_device("a1")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    mocker.patch.object(handlers, "REPORT_STATE_TIMEOUT_SECONDS", 0.01)
+    failing_state(state, mocker, "get_state", None)
+
+    await pull(integration)
+
+    assert warning_titles(warnings) == [REFUSED_A1]
+
+
+@pytest.mark.asyncio
+async def test_forbidden_fixes_are_reported_on_the_next_run_when_the_warning_is_not_published(
+        druid, state, sent, warnings, integration):
+    druid.add_device("a1")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    warnings.side_effect = TimeoutError("PubSub publish timed out")
+
+    await pull(integration)
+
+    assert forbidden_key(integration, "ARGOS", "a1") not in state.values
+    warnings.reset_mock(side_effect=True)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [REFUSED_A1]
+
+
+@pytest.mark.asyncio
+async def test_a_report_that_runs_out_of_time_is_made_on_the_next_run(druid, state, sent, warnings, integration,
+                                                                      mocker):
+    druid.add_device("a1")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    mocker.patch.object(handlers, "REPORT_TIMEOUT_SECONDS", 0.01)
+
+    async def slow_publish(**kwargs):
+        await asyncio.sleep(1)
+
+    warnings.side_effect = slow_publish
+
+    result = await pull(integration)
+
+    assert result["devices"] == 1  # the run still ends normally
+    assert forbidden_key(integration, "ARGOS", "a1") not in state.values
+    warnings.reset_mock(side_effect=True)
+    await pull(integration)
+
+    assert warning_titles(warnings) == [REFUSED_A1]
+
+
+@pytest.mark.asyncio
+async def test_a_run_cancelled_while_reporting_leaves_the_report_for_the_next_run(druid, state, sent, warnings,
+                                                                                  integration):
+    druid.add_device("a1")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    warnings.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await pull(integration)
+
+    assert forbidden_key(integration, "ARGOS", "a1") not in state.values
+
+
+@pytest.mark.asyncio
+async def test_fixes_that_fail_on_other_errors_are_grouped_in_one_warning_per_run(druid, state, sent, warnings,
+                                                                                  integration):
+    for device_id in ("a1", "b2", "c3", "d4"):
+        druid.add_device(device_id)
+    druid.fail("/api/v2/gps/device/b2/", 404)
+    druid.fail("/api/v2/gps/device/c3/", 404)
+    druid.fail("/api/v2/argos_location/device/c3/", 500)
+    druid.fail("/api/v2/argos_location/device/d4/", 403)
+
+    await pull(integration)
+    await pull(integration)
+
+    titles = warning_titles(warnings)
+    # The 403 once, the other errors on every run they happen in.
+    assert titles.count("ARGOS fixes of 1 of 4 devices checked are not pulled: the Ecotopia account may not read "
+                        "them (HTTP 403)") == 1
     assert all(call.kwargs["level"].name == "WARNING" for call in warnings.call_args_list)
+    failed = [call.kwargs for call in warnings.call_args_list if call.kwargs["title"].startswith("Could not read")]
+    assert [call["title"] for call in failed] == [
+        "Could not read the GPS fixes of 2 devices and the ARGOS fixes of 1 device this run; they are read "
+        "again next run"] * 2
+    assert failed[0]["data"] == {"devices": 2, "errors": [
+        {"fix_kind": "GPS", "status_code": 404, "error": "Druid rejected the GPS fixes request: HTTP 404",
+         "devices": ["b2", "c3"]},
+        {"fix_kind": "ARGOS", "status_code": 500, "error": "Druid rejected the ARGOS fixes request: HTTP 500",
+         "devices": ["c3"]},
+    ]}
+
+
+@pytest.mark.asyncio
+async def test_other_errors_are_reported_before_the_403s_so_a_slow_redis_does_not_lose_them(
+        druid, state, sent, warnings, integration, mocker):
+    druid.add_device("a1")
+    druid.add_device("b2")
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    druid.fail("/api/v2/gps/device/b2/", 500)
+    mocker.patch.object(handlers, "REPORT_TIMEOUT_SECONDS", 0.05)
+    failing_state(state, mocker, "get_state", None)  # the 403 check outlasts the report's time
+
+    await pull(integration)
+
+    assert warning_titles(warnings) == [
+        "Could not read the GPS fixes of 1 device this run; they are read again next run: "
+        "Druid rejected the GPS fixes request: HTTP 500"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_in_which_no_device_can_read_any_fixes_fails(druid, state, sent, warnings, integration):
+    for device_id in ("a1", "b2"):
+        druid.add_device(device_id)
+        druid.fail(f"/api/v2/argos_location/device/{device_id}/", 403)
+    druid.fail("/api/v2/gps/device/a1/", 403)
+    druid.fail("/api/v2/gps/device/b2/", 500)
+
+    with pytest.raises(handlers.IntegrationBadResponseError, match="Every device this run reached failed"):
+        await pull(integration)
+
+    # The refused and failed fixes were still reported.
+    assert len(warning_titles(warnings)) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_error_without_a_status_is_reported_with_a_null_status_code(druid, state, sent, warnings,
+                                                                             integration):
+    druid.add_device("a1")
+    druid.fail("/api/v2/gps/device/a1/", httpx.ReadTimeout("timed out"))
+
+    await pull(integration)
+
+    [error] = warnings.call_args.kwargs["data"]["errors"]
+    assert error["status_code"] is None
+    assert error["devices"] == ["a1"]
+
+
+@pytest.mark.asyncio
+async def test_skipped_fixes_are_reported_when_the_run_then_fails(druid, state, sent, warnings, integration,
+                                                                  mocker):
+    mocker.patch.object(handlers, "DEVICE_CONCURRENCY", 1)
+    for device_id in ("a1", "b2"):
+        druid.add_device(device_id)
+    druid.fail("/api/v2/argos_location/device/a1/", 403)
+    druid.fail("/api/v2/device/id/b2", 429)
+
+    with pytest.raises(handlers.IntegrationRateLimitError):
+        await pull(integration)
+
+    assert ("ARGOS fixes of 1 of 2 devices checked are not pulled: the Ecotopia account may not read them "
+            "(HTTP 403)") in warning_titles(warnings)
 
 
 @pytest.mark.asyncio
@@ -456,9 +733,11 @@ async def test_a_failing_device_is_skipped_with_a_warning_and_the_others_are_sen
 
     assert sorted(o["source"] for o in observations(sent)) == ["a1", "c3"]
     assert result["devices_skipped"] == 1
-    titles = warning_titles(warnings)
-    assert any(title.startswith("Skipped the GPS fixes of device b2") for title in titles)
-    assert any(title.startswith("Skipped the ARGOS fixes of device b2") for title in titles)
+    assert warning_titles(warnings) == [
+        "Could not read the GPS fixes of 1 device and the ARGOS fixes of 1 device this run; they are read "
+        "again next run"]
+    errors = warnings.call_args.kwargs["data"]["errors"]
+    assert [(error["fix_kind"], error["devices"]) for error in errors] == [("GPS", ["b2"]), ("ARGOS", ["b2"])]
     assert all(call.kwargs["level"].name == "WARNING" for call in warnings.call_args_list)
 
 
@@ -1267,7 +1546,9 @@ async def test_one_kind_failing_does_not_hold_back_the_other(druid, state, sent,
 
     assert times(sent, kind="ARGOS") == [ts(0)]
     assert result["devices_skipped"] == 0
-    assert any(title.startswith("Skipped the GPS fixes of device a1 this run") for title in warning_titles(warnings))
+    assert warning_titles(warnings) == [
+        "Could not read the GPS fixes of 1 device this run; they are read again next run: "
+        "Druid rejected the GPS fixes request: HTTP 404"]
 
 
 @pytest.mark.asyncio
