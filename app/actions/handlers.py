@@ -68,7 +68,8 @@ RESUME_SOURCE_ID = "__pull_observations_resume__"
 FORBIDDEN_REPORTED_SOURCE_ID = "__forbidden_fixes_reported__"
 REPORT_FORBIDDEN_FIXES_EVERY_SECONDS = 24 * 3600
 # The skipped fixes are reported at the end of a run, which may be close to its limit by then: the report
-# gets this long in all, and Redis this long for each check of those keys.
+# gets this long in all (kept in hand by STOP_SENDING_BEFORE_LIMIT_SECONDS), and Redis this long for each
+# check of those keys.
 REPORT_TIMEOUT_SECONDS = 20
 REPORT_STATE_TIMEOUT_SECONDS = 5
 # Druid session tokens, kept between runs as v1 did (v1 kept them 48 hours in Redis).
@@ -88,11 +89,12 @@ DEVICE_CONCURRENCY = 4
 MAX_FIX_PAGES = 10
 OBSERVATIONS_BATCH_SIZE = 200
 # No batch is sent to Gundi later than this before the runner's limit (MAX_ACTION_EXECUTION_TIME):
-# room for the Gundi retry loop (its timeout plus its longest wait; see app/services/gundi.py) and the
-# cursor save after it. A send that hangs on its request timeouts can still outlast this, but the
-# cursor is saved after each batch, so a run cut off by the runner sends at most that one batch again
-# (see _batches).
-STOP_SENDING_BEFORE_LIMIT_SECONDS = int(GUNDI_API_RETRY["timeout"] + GUNDI_API_RETRY["wait_max"]) + 30
+# room for the Gundi retry loop (its timeout plus its longest wait; see app/services/gundi.py), the
+# end-of-run report of skipped fixes, and the cursor and resume-point saves. A send that hangs on its
+# request timeouts can still outlast this, but the cursor is saved after each batch, so a run cut off
+# by the runner sends at most that one batch again (see _batches).
+STOP_SENDING_BEFORE_LIMIT_SECONDS = (int(GUNDI_API_RETRY["timeout"] + GUNDI_API_RETRY["wait_max"])
+                                     + REPORT_TIMEOUT_SECONDS + 30)
 # No Druid call is started later than this before the runner's limit. A call in flight then ends
 # within one retry budget, as a token renewal checks the deadline before its login and again before
 # the call is repeated, so well before the limit. Reading stops before sending does, so a page read
@@ -457,16 +459,17 @@ def _device_label(device: Device, shared_marks: set) -> str:
     return f"{device.mark} (Druid id {device.id})" if device.mark in shared_marks else device.mark
 
 
-def _forbidden_fixes_report(kind: FixKind, reported: List[Device], refused: int, devices: int,
+def _forbidden_fixes_report(kind: FixKind, reported: List[Device], refused: int, checked: int, devices: int,
                             shared_marks: set) -> Tuple[str, dict]:
     """The title and details of the warning for the devices whose fixes of a kind the account may not read.
 
     `reported` are the devices due a report (see REPORT_FORBIDDEN_FIXES_EVERY_SECONDS), `refused` how many
-    the run found refused in all, and `devices` how many the account has.
+    the run found refused in all, `checked` how many devices the run reached, and `devices` how many the
+    account has: a run may not reach them all.
     """
     count = len(reported)
-    title = (f"{kind.label} fixes of {count} of {_plural(devices, 'device')} are not pulled: the Ecotopia "
-             "account may not read them (HTTP 403)")
+    title = (f"{kind.label} fixes of {count} of {_plural(checked, 'device')} checked are not pulled: the "
+             "Ecotopia account may not read them (HTTP 403)")
     if count != refused:
         title += f"; {refused} are refused this run, the others reported in the last " \
                  f"{REPORT_FORBIDDEN_FIXES_EVERY_SECONDS // 3600} h"
@@ -475,6 +478,7 @@ def _forbidden_fixes_report(kind: FixKind, reported: List[Device], refused: int,
         "status_code": 403,
         "devices_reported": count,
         "devices_refused_this_run": refused,
+        "devices_checked_this_run": checked,
         "devices_on_account": devices,
         "devices": sorted(_device_label(device, shared_marks) for device in reported),
         "action": f"Give the Ecotopia account access to these devices' {kind.label} fixes, "
@@ -825,10 +829,13 @@ class _ObservationsPuller:
                     return
                 try:
                     await self._pull_kind(device, kind, status, cursors)
-                except DruidForbidden:
+                except DruidForbidden as e:
                     logger.info("Skipped the %s fixes of device %s: the Ecotopia account may not read them "
                                 "(HTTP 403) (integration %s)", kind.label, device.mark, self.integration_id)
                     self.forbidden_fixes.setdefault(kind, {})[device.id] = device
+                    # A device none of whose kinds can be read counts as skipped, so a run in which the
+                    # account can read nothing fails rather than reporting success once a day.
+                    failures.append(str(e))
                 except DruidError as e:
                     if _is_systemic(e):
                         raise
@@ -847,25 +854,26 @@ class _ObservationsPuller:
             self.skipped[device.id] = str(e)
             await self._warn(f"Skipped device {device.mark} this run: {e}", device=device.mark, error=str(e))
 
-    async def _report_skipped_fixes(self, devices: int):
+    async def _report_skipped_fixes(self, checked: int, devices: int):
         """One warning per fix kind the account may not read, and one for the fixes that failed otherwise.
 
         A 403 stays until someone changes the account in Ecotopia, so each refused device is reported once
         every REPORT_FORBIDDEN_FIXES_EVERY_SECONDS, and on the run that first finds it refused; the warning
         lists the devices due. A device is marked reported only once its warning is published, so a warning
         that fails or is cut off is published again next run. Other errors usually pass and their fixes are
-        read again next run, so they are reported on every run they happen in.
+        read again next run, so they are reported on every run they happen in; first, as they need no Redis
+        and, unlike the 403s, are not reported again if the report runs out of time.
         """
+        if self.failed_fixes:
+            title, data = _failed_fixes_report(self.failed_fixes, self.shared_marks)
+            await self._warn(title, **data)
         for kind in FixKind:
             refused = list((self.forbidden_fixes.get(kind) or {}).values())
             due = await self._not_reported(kind, refused)
             if due:
-                title, data = _forbidden_fixes_report(kind, due, len(refused), devices, self.shared_marks)
+                title, data = _forbidden_fixes_report(kind, due, len(refused), checked, devices, self.shared_marks)
                 if await self._warn(title, **data):
                     await self._mark_reported(kind, due)
-        if self.failed_fixes:
-            title, data = _failed_fixes_report(self.failed_fixes, self.shared_marks)
-            await self._warn(title, **data)
 
     async def _not_reported(self, kind: FixKind, refused: List[Device]) -> List[Device]:
         """The refused devices not reported for this kind within REPORT_FORBIDDEN_FIXES_EVERY_SECONDS.
@@ -955,10 +963,12 @@ class _ObservationsPuller:
             errors = [task.exception() for task in done if not task.cancelled() and task.exception()]
             # Reported even when the run then fails, as those fixes were skipped all the same.
             try:
-                await asyncio.wait_for(self._report_skipped_fixes(len(devices)), REPORT_TIMEOUT_SECONDS)
+                await asyncio.wait_for(self._report_skipped_fixes(len(started), len(devices)),
+                                       REPORT_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
-                logger.warning("Ran out of time reporting the skipped fixes (integration %s); the 403s are "
-                               "reported on a later run.", self.integration_id)
+                logger.warning("Ran out of time reporting the skipped fixes (integration %s); 403s not yet "
+                               "reported are reported on a later run, other errors only in this log.",
+                               self.integration_id)
             if errors:
                 raise errors[0]
         finally:
