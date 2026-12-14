@@ -1544,3 +1544,11 @@ async def test_a_held_since_that_is_not_a_time_is_replaced(druid, state, sent, w
         await pull(integration)
 
     assert isinstance(state.values[key]["GPS"]["held_since"], float)
+
+
+@pytest.mark.parametrize("configured", [[], {}])
+def test_pull_config_rejects_a_subject_type_that_is_not_text(configured):
+    import pydantic
+
+    with pytest.raises(pydantic.ValidationError):
+        PullObservationsConfig.parse_obj({"subject_type": configured})
