@@ -1,8 +1,6 @@
-from typing import Optional
-
 from pydantic import Field, SecretStr, validator
 
-from app.services.utils import GlobalUISchemaOptions
+from app.services.utils import GlobalUISchemaOptions, OptionalStringType
 from .core import AuthActionConfiguration, ExecutableActionMixin, PullActionConfiguration
 
 # Druid's API host, as every Gundi v1 integration was set up with it. A connection's base URL,
@@ -54,7 +52,7 @@ class PullObservationsConfig(PullActionConfiguration):
         ),
     )
 
-    subject_type: Optional[str] = Field(
+    subject_type: OptionalStringType = Field(
         None,
         title="Subject type",
         description=(

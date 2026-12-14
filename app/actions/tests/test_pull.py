@@ -257,6 +257,12 @@ def test_pull_config_subject_type_is_empty_unless_set(configured, expected):
     assert PullObservationsConfig.parse_obj(data).subject_type == expected
 
 
+def test_pull_config_schema_allows_empty_subject_type():
+    schema = json.loads(PullObservationsConfig.schema_json())
+
+    assert schema["properties"]["subject_type"]["type"] == ["string", "null"]
+
+
 @pytest.mark.asyncio
 async def test_observations_carry_the_configured_subject_type(druid, state, sent, warnings, integration):
     druid.add_device("a1")
