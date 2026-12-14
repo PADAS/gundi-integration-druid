@@ -1,6 +1,6 @@
 from pydantic import Field, SecretStr, validator
 
-from app.services.utils import GlobalUISchemaOptions
+from app.services.utils import GlobalUISchemaOptions, OptionalStringType
 from .core import AuthActionConfiguration, ExecutableActionMixin, PullActionConfiguration
 
 # Druid's API host, as every Gundi v1 integration was set up with it. A connection's base URL,
@@ -52,6 +52,23 @@ class PullObservationsConfig(PullActionConfiguration):
         ),
     )
 
-    ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
-        order=["run_on_schedule", "latest_fixes_for_new_devices"],
+    subject_type: OptionalStringType = Field(
+        None,
+        title="Subject type",
+        description=(
+            "The EarthRanger subject type given to birds and animals seen for the first time, for example "
+            "cape_vulture or elephant. Leave empty to keep EarthRanger's default. Birds and animals already "
+            "in EarthRanger keep their type."
+        ),
     )
+
+    ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
+        order=["run_on_schedule", "latest_fixes_for_new_devices", "subject_type"],
+    )
+
+    @validator("subject_type", pre=True)
+    def _blank_subject_type_is_none(cls, value):
+        # Only blank text means "no subject type"; anything else is left for the type to validate.
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
